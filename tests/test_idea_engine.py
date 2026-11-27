@@ -126,6 +126,8 @@ def test_init_idea_db_creates_schema_and_check_constraints_idempotently(tmp_path
             "last_heartbeat_at",
             "retry_count",
             "diagnostic_snapshot",
+            "last_error_reason",
+            "drain_requested",
         ]
 
         settings_cols = [
@@ -2270,6 +2272,83 @@ def test_reconcile_and_investigate_queue_skips_tickets_when_autonomous_disabled(
     )
     assert orphan_id in rep_orphan["requeued_ids"]
     assert rep_orphan["ticket"] is None
+
+
+def test_verify_idea_already_implemented_and_drain_requested_and_retry_cutoff(tmp_path: Path) -> None:
+    db_path = tmp_path / "telemetry.db"
+    src_dir = tmp_path / "src" / "agent_factory"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (src_dir / "feature_demo.py").write_text(
+        'def my_unique_helper():\n    return "/api/ideas/drain-queue"\n',
+        encoding="utf-8",
+    )
+
+    saved = idea_engine.save_ideas(
+        [
+            {
+                "title": "Añadir /api/ideas/drain-queue con my_unique_helper",
+                "category": "UX",
+                "impact": "Medio",
+                "simple_description": "Usa my_unique_helper y /api/ideas/drain-queue.",
+                "technical_prompt": "Implementa my_unique_helper",
+                "source": "manual",
+            },
+            {
+                "title": "Otra mejora nueva pendiente",
+                "category": "Rendimiento",
+                "impact": "Alto",
+                "simple_description": "Optimiza algo nuevo que no existe aún.",
+                "technical_prompt": "Prompt nuevo",
+                "source": "manual",
+            },
+        ],
+        db_path=db_path,
+    )
+    existing_id = int(saved[0]["id"])
+    new_id = int(saved[1]["id"])
+    idea_engine.update_idea_status(existing_id, "encolada", db_path=db_path)
+    idea_engine.update_idea_status(new_id, "encolada", db_path=db_path)
+
+    ok, msg = idea_engine.verify_idea_already_implemented(saved[0], tmp_path)
+    assert ok is True
+    assert "implementada" in msg.lower()
+
+    # Watchdog moves already-implemented queued idea to 'aplicada' without creating a ticket
+    rep = idea_engine.reconcile_and_investigate_queue(
+        db_path=db_path,
+        repo_root=tmp_path,
+    )
+    assert existing_id in rep["verified_implemented_ids"]
+    assert rep["ticket"] is None
+    after_existing = idea_engine.get_idea(existing_id, db_path=db_path)
+    assert after_existing is not None
+    assert after_existing["status"] == "aplicada"
+    assert after_existing["completed_at"] is not None
+    assert after_existing["last_error_reason"] == "Verificada en código existente"
+
+    # drain_requested persisted in SQLite and retry_count >= 2 cuts off to 'failed'
+    class _StubStaging:
+        def enqueue_improvement(self, title: str, prompt: str, metadata: dict | None = None) -> dict:
+            return {"is_building": True, "queue_size": 0}
+
+        def get_staging_status(self) -> dict:
+            return {"is_building": False, "queue_size": 0}
+
+    drain_res = idea_engine.drain_queued_ideas(staging_manager=_StubStaging(), db_path=db_path)
+    assert drain_res["ok"] is True
+    assert drain_res["enqueued_count"] == 1
+    assert idea_engine.has_drain_requested(db_path=db_path) is True
+
+    f1 = idea_engine.record_idea_failure_or_retry(new_id, "Command timed out after 180s", db_path=db_path)
+    assert f1["status"] == "encolada"
+    assert f1["retry_count"] == 1
+    assert f1["last_error_reason"] == "Timeout en pruebas"
+
+    f2 = idea_engine.record_idea_failure_or_retry(new_id, "Command timed out after 180s", db_path=db_path)
+    assert f2["status"] == "failed"
+    assert f2["retry_count"] == 2
+    assert f2["last_error_reason"] == "Timeout en pruebas"
+
 
 
 

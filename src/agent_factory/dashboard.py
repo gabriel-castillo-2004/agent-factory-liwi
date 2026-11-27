@@ -15137,6 +15137,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             const retryBadge = retryNum > 0
               ? ('<span class="liwi-retry-badge">⚠️ Reintento ' + retryNum + ' · Auto-investigada</span>')
               : '';
+            const errReason = String(idea.last_error_reason || idea.failure_reason || '').trim();
             const queuedIdsArr = Array.isArray(sqState.queued_idea_ids) ? sqState.queued_idea_ids : [];
             const inStaging = sqIsActive && (
               idNum === Number(sqState.current_idea_id) ||
@@ -15157,6 +15158,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                       (waitLabel ? ('<span class="liwi-radar-impact is-medium">' + escapeHtml(waitLabel) + '</span>') : '') +
                       retryBadge +
                     '</div>' +
+                    (retryNum > 0 && errReason ? ('<p class="liwi-radar-card-preview" style="color:var(--warn);">' + escapeHtml(errReason) + '</p>') : '') +
                     (desc ? ('<p class="liwi-radar-card-preview">' + escapeHtml(desc) + '</p>') : '') +
                   '</div>' +
                 '</div>' +
@@ -15177,9 +15179,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             const durationLabel = idea.duration_seconds !== null && idea.duration_seconds !== undefined
               ? formatDurationLabel(idea.duration_seconds)
               : '';
-            const failReason = String(idea.failure_reason || '').trim();
+            const failReason = String(idea.last_error_reason || idea.failure_reason || '').trim();
             const badgeHtml = isFailed
-              ? '<span class="liwi-impl-badge is-fail">⚠️ Falló tras investigación</span>'
+              ? '<span class="liwi-impl-badge is-fail">⚠️ Falló</span>'
               : '<span class="liwi-impl-badge is-ok">✅ Aplicada</span>';
             const revertBtnHtml = (!isFailed && histEntry && String(histEntry.status || '') !== 'revertida')
               ? ('<button type="button" class="btn btn-sm btn-warn" data-autonomous-revert="' + escapeHtml(String(histEntry.id)) + '">↩️ Deshacer</button>')
@@ -15195,7 +15197,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                       (durationLabel ? ('<span class="liwi-radar-impact is-medium">' + escapeHtml(durationLabel) + '</span>') : '') +
                       (commitSha ? ('<code>' + escapeHtml(commitSha) + '</code>') : '') +
                     '</div>' +
-                    (failReason ? ('<p class="liwi-radar-card-desc" style="color:var(--err);">' + escapeHtml(failReason) + '</p>') : '') +
+                    (failReason ? ('<p class="liwi-radar-card-preview" style="color:' + (isFailed ? 'var(--err)' : 'var(--muted)') + ';">' + escapeHtml(failReason) + '</p>') : '') +
                     (!failReason && desc ? ('<p class="liwi-radar-card-preview">' + escapeHtml(desc) + '</p>') : '') +
                   '</div>' +
                   revertBtnHtml +
@@ -17422,6 +17424,11 @@ def start_dashboard_server(
                 )
                 if auto_st["autonomous_enabled"] and not server._closing.is_set():
                     controller._get_autonomous_engine().start()
+                elif staging_mgr is not None and idea_engine.has_drain_requested(db_path=db_path) and not server._closing.is_set():
+                    idea_engine.drain_queued_ideas(
+                        staging_manager=staging_mgr,
+                        db_path=db_path,
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Autonomous engine auto-start skipped: %s", exc)
 

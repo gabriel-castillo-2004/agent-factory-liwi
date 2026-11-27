@@ -2121,7 +2121,8 @@ class FactorySelfImprover:
                 timeout_seconds=10.0,
                 env=clean_env,
             )
-            if diff_res.exit_code != 0:
+            empty_diff = diff_res.exit_code == 0
+            if not empty_diff:
                 name_chk = self.runner.run(["git", "config", "--get", "user.name"], cwd=self.repo_root, env=clean_env)
                 email_chk = self.runner.run(["git", "config", "--get", "user.email"], cwd=self.repo_root, env=clean_env)
                 commit_prefix = (
@@ -2182,8 +2183,8 @@ class FactorySelfImprover:
                     finish_idea_execution(
                         idea_id,
                         status="implemented",
-                        current_step="Integrando",
-                        commit_sha=commit_sha,
+                        current_step="Verificada" if empty_diff else "Integrando",
+                        failure_reason="Verificada en código existente" if empty_diff else None,
                         db_path=telemetry_db,
                         now=self.clock.now(),
                     )

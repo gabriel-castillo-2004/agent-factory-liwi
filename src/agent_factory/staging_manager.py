@@ -1164,13 +1164,43 @@ class StagingManager:
                     logging.getLogger(__name__).debug("start_idea_execution skipped: %s", exc)
 
             worktree_path: Path | None = None
+            skip_already_implemented = False
+            if cur_idea_id is not None:
+                try:
+                    from agent_factory.idea_engine import (
+                        finish_idea_execution,
+                        verify_idea_already_implemented,
+                    )
+
+                    already_done, _why = verify_idea_already_implemented(
+                        {
+                            "title": task.get("title", ""),
+                            "simple_description": task_meta.get("simple_description", ""),
+                            "technical_prompt": task.get("prompt", ""),
+                        },
+                        self.repo_root,
+                    )
+                    if already_done:
+                        finish_idea_execution(
+                            cur_idea_id,
+                            status="aplicada",
+                            current_step="Verificada",
+                            failure_reason="Verificada en código existente",
+                            clear_heartbeat=True,
+                            db_path=task_db_path,
+                        )
+                        skip_already_implemented = True
+                except Exception as exc:  # noqa: BLE001
+                    logging.getLogger(__name__).debug("verify_idea_already_implemented skipped: %s", exc)
+
             try:
-                worktree_path = self.ensure_worktree()
-                self._sync_empty_staging_to_base(worktree_path)
-                if self._executor is not None:
-                    self._executor(worktree_path, task)
-                else:
-                    self._default_execute(worktree_path, task)
+                if not skip_already_implemented:
+                    worktree_path = self.ensure_worktree()
+                    self._sync_empty_staging_to_base(worktree_path)
+                    if self._executor is not None:
+                        self._executor(worktree_path, task)
+                    else:
+                        self._default_execute(worktree_path, task)
                 with self._cond:
                     self._last_error = None
             except Exception as exc:  # noqa: BLE001
@@ -1178,8 +1208,34 @@ class StagingManager:
                 err_msg = redact_secrets(raw_exc)
                 if is_quota_429_error(err_msg):
                     self._preserve_429_partial_work(worktree_path, task, raw_exc)
+                    if cur_idea_id is not None:
+                        try:
+                            from agent_factory.idea_engine import finish_idea_execution
+
+                            finish_idea_execution(
+                                cur_idea_id,
+                                status="encolada",
+                                current_step="",
+                                failure_reason="Cuota agotada",
+                                clear_heartbeat=True,
+                                db_path=task_db_path,
+                            )
+                        except Exception as fin_exc:  # noqa: BLE001
+                            logging.getLogger(__name__).debug("finish_idea_execution (429) skipped: %s", fin_exc)
                 else:
                     self._cleanup_worktree()
+                    if cur_idea_id is not None:
+                        try:
+                            from agent_factory.idea_engine import record_idea_failure_or_retry
+
+                            record_idea_failure_or_retry(
+                                cur_idea_id,
+                                err_msg,
+                                max_retries=2,
+                                db_path=task_db_path,
+                            )
+                        except Exception as fin_exc:  # noqa: BLE001
+                            logging.getLogger(__name__).debug("record_idea_failure_or_retry skipped: %s", fin_exc)
                     with self._cond:
                         self._last_error = err_msg
             finally:
@@ -1188,6 +1244,40 @@ class StagingManager:
                     self._current_task = None
                     self._current_idea_id = None
                     self._cond.notify_all()
+                if not self._shutdown_requested:
+                    try:
+                        from agent_factory.idea_engine import (
+                            claim_next_drain_idea,
+                            get_quota_status,
+                            has_drain_requested,
+                            set_drain_requested,
+                        )
+
+                        eff_db = task_db_path if task_db_path is not None else self._db_path
+                        if has_drain_requested(db_path=eff_db) and not get_quota_status(db_path=eff_db).get("is_paused"):
+                            next_idea = claim_next_drain_idea(db_path=eff_db)
+                            if next_idea is not None:
+                                with self._cond:
+                                    if not self._shutdown_requested and not self._queue:
+                                        self._queue.append(
+                                            {
+                                                "title": next_idea["title"],
+                                                "prompt": next_idea["technical_prompt"],
+                                                "metadata": {
+                                                    "idea_id": int(next_idea["id"]),
+                                                    "category": next_idea["category"],
+                                                    "impact": next_idea["impact"],
+                                                    "source": next_idea["source"],
+                                                    "drain_queue": True,
+                                                    **({"db_path": str(eff_db)} if eff_db is not None else {}),
+                                                },
+                                            }
+                                        )
+                                        self._cond.notify_all()
+                            else:
+                                set_drain_requested(False, db_path=eff_db)
+                    except Exception as drain_exc:  # noqa: BLE001
+                        logging.getLogger(__name__).debug("SQLite drain_requested next claim skipped: %s", drain_exc)
 
     def enqueue_improvement(
         self,

@@ -9302,17 +9302,28 @@ def test_drain_queue_endpoint_and_autonomous_history_merge(tmp_path: Path) -> No
         d_code, d_data = _http_json(f"{base_url}/api/ideas/drain-queue", method="POST")
         assert d_code == 200
         assert d_data["ok"] is True
-        assert d_data["enqueued_count"] == 2
-        assert len(enqueued_calls) == 2
+        assert d_data["enqueued_count"] == 1
+        assert len(enqueued_calls) == 1
+        assert idea_engine.has_drain_requested(db_path=telemetry_db) is True
         assert idea_engine.get_autonomous_state(db_path=telemetry_db)["autonomous_enabled"] is False
 
+        idea_engine.record_idea_failure_or_retry(
+            int(created[1]["id"]),
+            "Command timed out",
+            max_retries=1,
+            db_path=telemetry_db,
+        )
         i_code, i_data = _http_json(f"{base_url}/api/ideas?status=implemented")
         assert i_code == 200
         titles = [it["title"] for it in i_data["ideas"]]
         assert "Historial Previo Sin Idea" in titles
         assert "staging_queue" in i_data
         assert i_data["staging_queue"]["active"] is True
-        assert i_data["staging_queue"]["pending_count"] == 3
+        assert i_data["staging_queue"]["pending_count"] == 2
+
+        f_code, f_data = _http_json(f"{base_url}/api/ideas?status=failed")
+        assert f_code == 200
+        assert any(it["last_error_reason"] == "Timeout en pruebas" for it in f_data["ideas"])
 
         st_code, st_data = _http_json(f"{base_url}/api/autonomous/status")
         assert st_code == 200
@@ -9320,6 +9331,7 @@ def test_drain_queue_endpoint_and_autonomous_history_merge(tmp_path: Path) -> No
         assert "⚙️ Procesando cola" in DASHBOARD_HTML
         assert "🔄 En staging" in DASHBOARD_HTML
         assert "⏳ Cola en ejecución en staging..." in DASHBOARD_HTML
+        assert "last_error_reason" in DASHBOARD_HTML
     finally:
         server.shutdown()
         server.server_close()

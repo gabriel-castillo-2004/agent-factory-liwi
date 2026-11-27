@@ -167,6 +167,8 @@ _IDEA_JOIN_SELECT_SQL = (
     "COALESCE(NULLIF(i.current_step, ''), e.current_step, '') AS current_step, "
     "MAX(COALESCE(i.retry_count, 0), COALESCE(e.retry_count, 0)) AS retry_count, "
     "i.diagnostic_snapshot, "
+    "COALESCE(NULLIF(i.last_error_reason, ''), e.failure_reason, '') AS last_error_reason, "
+    "COALESCE(i.drain_requested, 0) AS drain_requested, "
     "e.failure_reason "
     "FROM improvement_ideas AS i "
     "LEFT JOIN idea_execution_state AS e ON e.idea_id = i.id"
@@ -275,6 +277,8 @@ def _ensure_idea_schema(conn: sqlite3.Connection) -> None:
         ("last_heartbeat_at", "TEXT"),
         ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
         ("diagnostic_snapshot", "TEXT NOT NULL DEFAULT ''"),
+        ("last_error_reason", "TEXT NOT NULL DEFAULT ''"),
+        ("drain_requested", "INTEGER NOT NULL DEFAULT 0"),
     )
     for col_name, col_def in idea_col_migrations:
         if col_name not in existing_idea_cols:
@@ -773,6 +777,8 @@ def _row_to_idea(row: sqlite3.Row) -> dict[str, Any]:
     raw_step = row["current_step"] if "current_step" in keys else ""
     raw_retry = row["retry_count"] if "retry_count" in keys else 0
     raw_diag = row["diagnostic_snapshot"] if "diagnostic_snapshot" in keys else ""
+    raw_last_err = row["last_error_reason"] if "last_error_reason" in keys else ""
+    raw_drain = row["drain_requested"] if "drain_requested" in keys else 0
     raw_failure = row["failure_reason"] if "failure_reason" in keys else None
     return {
         "id": int(row["id"]),
@@ -792,6 +798,8 @@ def _row_to_idea(row: sqlite3.Row) -> dict[str, Any]:
         "current_step": str(raw_step or ""),
         "retry_count": max(0, int(raw_retry or 0)),
         "diagnostic_snapshot": str(raw_diag or ""),
+        "last_error_reason": str(raw_last_err or ""),
+        "drain_requested": bool(int(raw_drain or 0)),
         "failure_reason": str(raw_failure) if raw_failure else None,
     }
 
@@ -2620,6 +2628,7 @@ def finish_idea_execution(
             )
             if ref_start_dt is not None:
                 duration_val = round(max(0.0, (ref_now - ref_start_dt).total_seconds()), 2)
+        short_err_reason = format_short_error_reason(clean_reason or "") if clean_reason else ""
         conn.execute(
             """
             UPDATE improvement_ideas
@@ -2628,10 +2637,23 @@ def finish_idea_execution(
                 duration_seconds = COALESCE(?, duration_seconds),
                 current_step = ?,
                 last_heartbeat_at = ?,
-                retry_count = ?
+                retry_count = ?,
+                last_error_reason = CASE WHEN ? != '' THEN ? ELSE last_error_reason END,
+                drain_requested = CASE WHEN ? IN ('aplicada', 'failed', 'descartada') THEN 0 ELSE drain_requested END
             WHERE id = ?;
             """,
-            (db_status, completed_val, duration_val, clean_step, next_hb, next_retry, valid_id),
+            (
+                db_status,
+                completed_val,
+                duration_val,
+                clean_step,
+                next_hb,
+                next_retry,
+                short_err_reason,
+                short_err_reason,
+                db_status,
+                valid_id,
+            ),
         )
         conn.execute(
             """
@@ -3020,6 +3042,44 @@ def reconcile_and_investigate_queue(
     requeued_ids = list(base_report["reconciled"]["requeued_ids"])
     failed_ids = list(base_report["reconciled"]["failed_ids"])
 
+    verified_implemented_ids: list[int] = []
+    # Validate queued ideas against actual repository code/git log
+    conn_v: sqlite3.Connection | None = None
+    queued_for_verify: list[dict[str, Any]] = []
+    try:
+        conn_v = _open_connection(db_path)
+        rows_v = conn_v.execute(
+            f"{_IDEA_JOIN_SELECT_SQL} WHERE i.status = 'encolada' ORDER BY i.id ASC;"
+        ).fetchall()
+        queued_for_verify = [_row_to_idea(r) for r in rows_v]
+    finally:
+        if conn_v is not None:
+            conn_v.close()
+
+    for q_item in queued_for_verify:
+        already_done, _why = verify_idea_already_implemented(q_item, eff_root)
+        if already_done:
+            qid = int(q_item["id"])
+            finish_idea_execution(
+                qid,
+                status="aplicada",
+                current_step="Verificada",
+                failure_reason="Verificada en código existente",
+                clear_heartbeat=True,
+                db_path=db_path,
+                now=ref_now,
+            )
+            verified_implemented_ids.append(qid)
+            reconciled_actions.append(
+                {
+                    "idea_id": qid,
+                    "title": q_item["title"],
+                    "action": "verified_already_implemented",
+                    "reason": "Verificada en código existente",
+                    "retry_count": int(q_item.get("retry_count") or 0),
+                }
+            )
+
     # Check if Automejora is ON (without quota_pause), worker is inactive, and first queued idea waited > stale_wait_seconds
     stale_wait_ids: list[int] = []
     auto_st = get_autonomous_state(db_path=db_path)
@@ -3098,7 +3158,9 @@ def reconcile_and_investigate_queue(
             if conn is not None:
                 conn.close()
 
-    stall_detected = bool(reconciled_actions)
+    stall_detected = any(
+        a.get("action") != "verified_already_implemented" for a in reconciled_actions
+    )
     diagnostic_snapshot: dict[str, Any] | None = None
     ticket: dict[str, Any] | None = None
     locks_removed: list[str] = []
@@ -3167,6 +3229,7 @@ def reconcile_and_investigate_queue(
         "locks_removed": locks_removed,
         "ticket": ticket,
         "stale_wait_ids": stale_wait_ids,
+        "verified_implemented_ids": verified_implemented_ids,
         "requeued_ids": requeued_ids,
         "failed_ids": failed_ids,
         "actions": reconciled_actions,
@@ -3174,12 +3237,202 @@ def reconcile_and_investigate_queue(
     }
 
 
+def format_short_error_reason(raw_error: str) -> str:
+    """Return a concise, human-readable Spanish reason for retry/failure display."""
+    clean = redact_secrets(str(raw_error or "").strip())
+    if not clean:
+        return ""
+    lower = clean.lower()
+    if is_quota_429_error(clean) or "cuota" in lower or "quota" in lower:
+        return "Cuota agotada"
+    if "timeout" in lower or "timed out" in lower or "tiempo límite" in lower:
+        return "Timeout en pruebas"
+    if "syntaxerror" in lower or "indentationerror" in lower or "error de sintaxis" in lower:
+        return "Error de sintaxis en staging"
+    if "pytest" in lower or "ruff" in lower or "assertionerror" in lower:
+        return "Fallo en pruebas de verificación"
+    if "verificada en código existente" in lower:
+        return "Verificada en código existente"
+    first_line = clean.splitlines()[0].strip()
+    return first_line[:117] + ("..." if len(first_line) > 120 else "")
+
+
+def verify_idea_already_implemented(
+    idea: Mapping[str, Any],
+    repo_dir: Path | str,
+) -> tuple[bool, str]:
+    """Check git log -n 50 and src/agent_factory/ to see if the idea is already in main."""
+    eff_root = Path(repo_dir).resolve()
+    title = str(idea.get("title") or "").strip()
+    desc = str(idea.get("simple_description") or "").strip()
+    prompt = str(idea.get("technical_prompt") or "").strip()
+
+    # 1. Check last 50 commits in git log
+    norm_title = re.sub(r"^[^\w]+", "", title, flags=re.UNICODE).strip().lower()
+    if len(norm_title) >= 12 and (eff_root / ".git").exists():
+        try:
+            res = subprocess.run(
+                ["git", "log", "-n", "50", "--oneline"],
+                cwd=str(eff_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0:
+                log_lower = res.stdout.lower()
+                if norm_title in log_lower:
+                    return True, "Ya implementada en el repositorio"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # 2. Extract concrete endpoints, filenames, and identifiers from title/desc/prompt
+    combined = f"{title}\n{desc}\n{prompt}"
+    candidates: list[str] = []
+    for ep in re.findall(r"/api/[a-zA-Z0-9_/-]+", combined):
+        ep_clean = ep.rstrip("/.,;:")
+        if len(ep_clean) >= 6 and ep_clean not in candidates:
+            candidates.append(ep_clean)
+    for bt in re.findall(r"`([a-zA-Z_][a-zA-Z0-9_./-]{3,60})`", combined):
+        if bt not in candidates and not bt.startswith(("src/", "tests/")):
+            candidates.append(bt)
+    for fn in re.findall(r"\b([a-z][a-z0-9_]{3,}\.[a-z]{1,4})\b", combined):
+        if fn not in candidates:
+            candidates.append(fn)
+    for sym in re.findall(r"\b([a-z]+_[a-z0-9_]{3,})\b", combined):
+        if sym not in candidates:
+            candidates.append(sym)
+
+    if not candidates:
+        return False, ""
+
+    src_dir = eff_root / "src" / "agent_factory"
+    if not src_dir.is_dir():
+        return False, ""
+
+    corpus_parts: list[str] = []
+    for py_file in src_dir.rglob("*.py"):
+        try:
+            corpus_parts.append(py_file.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+    if not corpus_parts:
+        return False, ""
+    corpus = "\n".join(corpus_parts)
+
+    matched = [cand for cand in candidates[:12] if cand in corpus]
+    if matched and (len(matched) >= 2 or (len(candidates) == 1 and len(matched) == 1)):
+        return True, "Ya implementada en el repositorio"
+    return False, ""
+
+
+def set_drain_requested(
+    enabled: bool,
+    *,
+    db_path: Path | str | None = None,
+) -> int:
+    """Persist drain_requested flag in SQLite improvement_ideas."""
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_connection(db_path)
+        if enabled:
+            cur = conn.execute(
+                "UPDATE improvement_ideas SET drain_requested = 1 "
+                "WHERE status IN ('encolada', 'implementando');"
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE improvement_ideas SET drain_requested = 0 "
+                "WHERE drain_requested != 0;"
+            )
+        conn.commit()
+        return int(cur.rowcount or 0)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def has_drain_requested(*, db_path: Path | str | None = None) -> bool:
+    """Return True when SQLite has queued/implementing ideas marked with drain_requested = 1."""
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_connection(db_path)
+        row = conn.execute(
+            "SELECT 1 FROM improvement_ideas "
+            "WHERE drain_requested = 1 AND status IN ('encolada', 'implementando') LIMIT 1;"
+        ).fetchone()
+        return row is not None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def claim_next_drain_idea(*, db_path: Path | str | None = None) -> dict[str, Any] | None:
+    """Return the next 'encolada' idea (ORDER BY id ASC LIMIT 1) when drain_requested = 1, or clear flag."""
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_connection(db_path)
+        row = conn.execute(
+            f"{_IDEA_JOIN_SELECT_SQL} "
+            "WHERE i.status = 'encolada' AND COALESCE(i.drain_requested, 0) = 1 "
+            "ORDER BY i.id ASC LIMIT 1;"
+        ).fetchone()
+        if row is not None:
+            return _row_to_idea(row)
+        # Fallback if a new encolada row was added while drain_requested was active
+        active_drain = conn.execute(
+            "SELECT 1 FROM improvement_ideas WHERE drain_requested = 1 LIMIT 1;"
+        ).fetchone()
+        if active_drain is not None:
+            row2 = conn.execute(
+                f"{_IDEA_JOIN_SELECT_SQL} WHERE i.status = 'encolada' ORDER BY i.id ASC LIMIT 1;"
+            ).fetchone()
+            if row2 is not None:
+                return _row_to_idea(row2)
+            conn.execute("UPDATE improvement_ideas SET drain_requested = 0 WHERE drain_requested != 0;")
+            conn.commit()
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def record_idea_failure_or_retry(
+    idea_id: int,
+    raw_error: str,
+    *,
+    max_retries: int = 2,
+    db_path: Path | str | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """Increment retry_count and save last_error_reason; mark 'failed' definitively once retry_count >= max_retries."""
+    valid_id = _validate_idea_id(idea_id)
+    if valid_id is None:
+        raise ValueError(f"idea_id inválido: {idea_id!r}")
+    short_reason = format_short_error_reason(raw_error) or "Error en staging"
+    current = get_idea(valid_id, db_path=db_path)
+    next_retry = (int(current["retry_count"]) if current is not None else 0) + 1
+    target_status = "failed" if next_retry >= max_retries else "encolada"
+    return finish_idea_execution(
+        valid_id,
+        status=target_status,
+        current_step="",
+        failure_reason=short_reason,
+        increment_retry=True,
+        clear_heartbeat=True,
+        db_path=db_path,
+        now=now,
+    )
+
+
 def drain_queued_ideas(
     *,
     staging_manager: Any | None = None,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Enqueue all 'encolada' ideas sequentially into .liwi-staging without enabling auto-ideation."""
+    """Mark drain_requested=1 in SQLite and dispatch the next single 'encolada' idea to .liwi-staging."""
     quota = get_quota_status(db_path=db_path)
     if quota.get("is_paused"):
         return {
@@ -3194,12 +3447,12 @@ def drain_queued_ideas(
             ),
         }
 
+    set_drain_requested(True, db_path=db_path)
     conn: sqlite3.Connection | None = None
     try:
         conn = _open_connection(db_path)
         rows = conn.execute(
-            f"{_IDEA_JOIN_SELECT_SQL} WHERE i.status = 'encolada' "
-            "ORDER BY COALESCE(i.queued_at, i.created_at) ASC, i.id ASC;"
+            f"{_IDEA_JOIN_SELECT_SQL} WHERE i.status = 'encolada' ORDER BY i.id ASC;"
         ).fetchall()
         queued_ideas = [_row_to_idea(row) for row in rows]
         counts = _query_idea_status_counts(conn)
@@ -3208,6 +3461,7 @@ def drain_queued_ideas(
             conn.close()
 
     if not queued_ideas:
+        set_drain_requested(False, db_path=db_path)
         return {
             "ok": True,
             "paused_quota": False,
@@ -3220,49 +3474,59 @@ def drain_queued_ideas(
         return {
             "ok": True,
             "paused_quota": False,
-            "enqueued_count": 0,
+            "enqueued_count": len(queued_ideas),
             "queued_ids": [int(i["id"]) for i in queued_ideas],
             "counts": counts,
         }
 
-    existing_ids: set[int] = set()
-    raw_queue = getattr(staging_manager, "_queue", None)
-    if isinstance(raw_queue, list):
-        for t in raw_queue:
-            if isinstance(t, Mapping) and isinstance(t.get("metadata"), Mapping):
-                tid = t["metadata"].get("idea_id")
-                if isinstance(tid, int):
-                    existing_ids.add(tid)
+    st = (
+        staging_manager.get_status()
+        if hasattr(staging_manager, "get_status")
+        else staging_manager.get_staging_status()
+    )
+    if st.get("is_building") or int(st.get("queue_size") or 0) > 0:
+        return {
+            "ok": True,
+            "paused_quota": False,
+            "enqueued_count": 0,
+            "queued_ids": [int(i["id"]) for i in queued_ideas],
+            "counts": counts,
+            "staging_status": st,
+        }
 
-    enqueued_ids: list[int] = []
-    last_staging_status: dict[str, Any] | None = None
-    for idea in queued_ideas:
-        if get_quota_status(db_path=db_path).get("is_paused"):
-            break
-        iid = int(idea["id"])
-        if iid in existing_ids:
-            continue
-        last_staging_status = staging_manager.enqueue_improvement(
-            title=idea["title"],
-            prompt=idea["technical_prompt"],
-            metadata={
-                "idea_id": iid,
-                "category": idea["category"],
-                "impact": idea["impact"],
-                "source": idea["source"],
-                "drain_queue": True,
-                **({"db_path": str(db_path)} if db_path is not None else {}),
-            },
-        )
-        enqueued_ids.append(iid)
+    next_idea = claim_next_drain_idea(db_path=db_path)
+    if next_idea is None:
+        set_drain_requested(False, db_path=db_path)
+        return {
+            "ok": True,
+            "paused_quota": False,
+            "enqueued_count": 0,
+            "queued_ids": [],
+            "counts": counts,
+            "staging_status": st,
+        }
+
+    iid = int(next_idea["id"])
+    last_staging_status = staging_manager.enqueue_improvement(
+        title=next_idea["title"],
+        prompt=next_idea["technical_prompt"],
+        metadata={
+            "idea_id": iid,
+            "category": next_idea["category"],
+            "impact": next_idea["impact"],
+            "source": next_idea["source"],
+            "drain_queue": True,
+            **({"db_path": str(db_path)} if db_path is not None else {}),
+        },
+    )
 
     return {
         "ok": True,
         "paused_quota": False,
-        "enqueued_count": len(enqueued_ids),
-        "queued_ids": enqueued_ids,
+        "enqueued_count": 1,
+        "queued_ids": [int(i["id"]) for i in queued_ideas],
         "counts": counts,
-        "staging_status": last_staging_status or staging_manager.get_staging_status(),
+        "staging_status": last_staging_status,
     }
 
 
@@ -4091,6 +4355,23 @@ class AutonomousEngine:
                 else None
             )
             if cycle_idea_id is not None:
+                already_done, _why = verify_idea_already_implemented(work_item, self.repo_root)
+                if already_done:
+                    finish_idea_execution(
+                        cycle_idea_id,
+                        status="aplicada",
+                        current_step="Verificada",
+                        failure_reason="Verificada en código existente",
+                        db_path=self.db_path,
+                    )
+                    return self._set_last_cycle_result(
+                        {
+                            "status": "verified_already_implemented",
+                            "executed": False,
+                            "promoted": False,
+                            "work_item": work_item,
+                        }
+                    )
                 start_idea_execution(
                     cycle_idea_id,
                     current_step="Analizando",
