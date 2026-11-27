@@ -402,7 +402,13 @@ class StagingManager:
 
     def _is_temp_staging_branch(self, branch_name: str) -> bool:
         clean = str(branch_name or "").strip()
-        if not clean or clean in {"main", "master", self.base_branch, self.staging_branch}:
+        protected_cf = {
+            "main",
+            "master",
+            self.base_branch.casefold(),
+            self.staging_branch.casefold(),
+        }
+        if not clean or clean.casefold() in protected_cf:
             return False
         prefixes = (
             f"{self.staging_branch}-",
@@ -435,7 +441,9 @@ class StagingManager:
 
         with self._worktree_setup_lock:
             with self._lock:
-                manager_busy = bool(self._is_building or self._is_promoting)
+                manager_busy = bool(
+                    self._is_building or self._is_promoting or len(self._queue) > 0
+                )
 
             repo_root_norm = _norm_path(self.repo_root)
             active_wt_norm = _norm_path(self.worktree_path)
@@ -457,6 +465,8 @@ class StagingManager:
                 if current_head and current_head != "HEAD":
                     protected_branches.add(current_head)
 
+            protected_branches_cf = {b.casefold() for b in protected_branches}
+
             list_res = self._run_git_safe(
                 ["worktree", "list", "--porcelain"],
                 errors=errors,
@@ -469,14 +479,27 @@ class StagingManager:
                 else []
             )
 
+            def _is_protected_entry(idx: int, entry: dict[str, Any], wt_norm: str) -> bool:
+                wt_branch = str(entry["branch"]) if entry.get("branch") else None
+                return (
+                    idx == 0
+                    or wt_norm == repo_root_norm
+                    or wt_norm == active_wt_norm
+                    or bool(entry.get("bare"))
+                    or bool(entry.get("locked"))
+                    or (wt_branch is not None and wt_branch.casefold() in protected_branches_cf)
+                )
+
             prunable_entries: list[dict[str, Any]] = []
+            prunable_indices: set[int] = set()
             registered_paths_norm: set[str] = set()
-            for entry in entries:
+            for idx, entry in enumerate(entries):
                 wt_path = _safe_resolve(Path(entry["path"]))
                 wt_norm = _norm_path(wt_path)
                 registered_paths_norm.add(wt_norm)
-                if entry.get("prunable") and wt_norm not in {repo_root_norm, active_wt_norm}:
+                if entry.get("prunable") and not _is_protected_entry(idx, entry, wt_norm):
                     prunable_entries.append(entry)
+                    prunable_indices.add(idx)
 
             prune_res = self._run_git_safe(
                 ["worktree", "prune"],
@@ -498,20 +521,17 @@ class StagingManager:
                     if branch:
                         active_branches.add(str(branch))
 
-            for entry in entries:
+            for idx, entry in enumerate(entries):
                 wt_path = _safe_resolve(Path(entry["path"]))
                 wt_norm = _norm_path(wt_path)
                 wt_branch = str(entry["branch"]) if entry.get("branch") else None
 
-                if entry.get("prunable") and wt_norm not in {repo_root_norm, active_wt_norm}:
+                if idx in prunable_indices:
+                    if not prune_succeeded:
+                        skipped.append(str(wt_path))
                     continue
 
-                if (
-                    wt_norm == repo_root_norm
-                    or wt_norm == active_wt_norm
-                    or (wt_branch is not None and wt_branch in protected_branches)
-                    or bool(entry.get("locked"))
-                ):
+                if _is_protected_entry(idx, entry, wt_norm):
                     skipped.append(str(wt_path))
                     if wt_branch:
                         active_branches.add(wt_branch)
@@ -588,6 +608,7 @@ class StagingManager:
                     except OSError as exc:
                         errors.append(redact_secrets(f"rmtree {child_resolved}: {exc}"))
 
+            active_branches_cf = {b.casefold() for b in active_branches}
             if not manager_busy:
                 refs_res = self._run_git_safe(
                     [
@@ -610,12 +631,15 @@ class StagingManager:
                         ts_raw = parts[1].strip()
                         if not branch_name:
                             continue
-                        if branch_name in protected_branches:
+                        if branch_name.casefold() in protected_branches_cf:
                             skipped.append(f"branch:{branch_name}")
                             continue
                         if not self._is_temp_staging_branch(branch_name):
                             continue
-                        if branch_name in active_branches:
+                        if (
+                            branch_name in active_branches
+                            or branch_name.casefold() in active_branches_cf
+                        ):
                             skipped.append(f"branch:{branch_name}")
                             continue
                         try:

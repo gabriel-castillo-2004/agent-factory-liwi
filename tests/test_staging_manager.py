@@ -1003,4 +1003,167 @@ def test_promote_staging_blocks_forbidden_empty_and_oversized_diffs(
         manager.shutdown()
 
 
+def test_prune_stale_worktrees_preserves_locked_prunable_bare_primary_and_queued_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Locked+prunable worktrees, bare/primary repo entries, failed prune entries, and queued/promoting states are strictly protected."""
+    repo = tmp_path / "repo_edge"
+    repo.mkdir()
+    primary_alias = tmp_path / ".liwi-staging-primary-alias"
+    primary_alias.mkdir()
+    bare_wt = tmp_path / ".liwi-staging-bare"
+    bare_wt.mkdir()
+    locked_prunable_wt = repo / ".liwi-staging-locked-missing"
+    orphan_err_dir = repo / ".liwi-staging-orphan-rmtree-err"
+    orphan_err_dir.mkdir()
+    old_ts = int(time.time()) - 9000
+    os.utime(primary_alias, (old_ts, old_ts))
+    os.utime(bare_wt, (old_ts, old_ts))
+    os.utime(orphan_err_dir, (old_ts, old_ts))
+
+    manager = StagingManager(repo_root=repo)
+    called_args: list[list[str]] = []
+
+    porcelain_out = (
+        f"worktree {primary_alias.resolve()}\n"
+        "HEAD 1111111\n"
+        "detached\n\n"
+        f"worktree {bare_wt.resolve()}\n"
+        "bare\n\n"
+        f"worktree {locked_prunable_wt.resolve()}\n"
+        "HEAD 2222222\n"
+        "branch refs/heads/liwi-staging-locked-missing\n"
+        "locked active worker\n"
+        "prunable gitdir file points to non-existent location\n"
+    )
+    refs_out = (
+        f"MAIN\t{old_ts}\n"
+        f"liwi-staging-locked-missing\t{old_ts}\n"
+        f"liwi-staging-valid-orphan\t{old_ts}\n"
+    )
+
+    def _fake_run_git(
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        timeout: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        called_args.append(list(args))
+        if args[:2] == ["rev-parse", "--abbrev-ref"]:
+            return subprocess.CompletedProcess(args, 0, stdout="HEAD\n", stderr="")
+        if args == ["worktree", "list", "--porcelain"]:
+            return subprocess.CompletedProcess(args, 0, stdout=porcelain_out, stderr="")
+        if args == ["worktree", "prune"]:
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        if args[:1] == ["for-each-ref"]:
+            return subprocess.CompletedProcess(args, 0, stdout=refs_out, stderr="")
+        if args[:2] == ["branch", "-D"]:
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    def _failing_rmtree(path: Any, **kwargs: Any) -> None:
+        raise OSError(f"locked directory: {path}")
+
+    monkeypatch.setattr(manager, "_run_git", _fake_run_git)
+    monkeypatch.setattr("agent_factory.staging_manager.shutil.rmtree", _failing_rmtree)
+
+    try:
+        summary = manager.prune_stale_worktrees(max_age_seconds=3600)
+
+        # Primary (index 0), bare, and locked+prunable entries were NEVER removed or marked pruned
+        assert not any(cmd[:2] == ["worktree", "remove"] for cmd in called_args)
+        assert summary["pruned_worktrees"] == []
+        assert str(primary_alias.resolve()) in summary["skipped"]
+        assert str(bare_wt.resolve()) in summary["skipped"]
+        assert str(locked_prunable_wt.resolve()) in summary["skipped"]
+
+        # Locked+prunable branch and case-variant MAIN were NEVER deleted
+        assert ["branch", "-D", "liwi-staging-locked-missing"] not in called_args
+        assert ["branch", "-D", "MAIN"] not in called_args
+        assert summary["pruned_branches"] == ["liwi-staging-valid-orphan"]
+        assert "branch:liwi-staging-locked-missing" in summary["skipped"]
+        assert "branch:MAIN" in summary["skipped"]
+
+        # rmtree OSError captured in errors without breaking flow
+        assert any("rmtree" in err and "locked directory" in err for err in summary["errors"])
+
+        # Queued work or active promotion blocks destructive pruning
+        for state_name in ("promoting", "queued"):
+            called_args.clear()
+            with manager._lock:
+                if state_name == "promoting":
+                    manager._is_promoting = True
+                else:
+                    manager._queue.append({"title": "queued", "prompt": "p", "metadata": {}})
+            try:
+                busy = manager.prune_stale_worktrees(max_age_seconds=0)
+            finally:
+                with manager._lock:
+                    manager._is_promoting = False
+                    manager._queue.clear()
+
+            assert ["worktree", "prune"] in called_args
+            assert not any(cmd[:2] == ["worktree", "remove"] for cmd in called_args)
+            assert not any(cmd[:2] == ["branch", "-D"] for cmd in called_args)
+            assert busy["pruned_worktrees"] == []
+            assert busy["pruned_branches"] == []
+    finally:
+        manager.shutdown()
+
+
+def test_prune_stale_worktrees_records_skipped_when_worktree_prune_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When git worktree prune fails, prunable entries are recorded as skipped and their branches are preserved."""
+    repo = tmp_path / "repo_prune_fail"
+    repo.mkdir()
+    ghost_wt = repo / ".liwi-staging-ghost-fail"
+    old_ts = int(time.time()) - 9000
+
+    manager = StagingManager(repo_root=repo)
+    porcelain_out = (
+        f"worktree {repo.resolve()}\n"
+        "HEAD 1111111\n"
+        "branch refs/heads/main\n\n"
+        f"worktree {ghost_wt.resolve()}\n"
+        "HEAD 2222222\n"
+        "branch refs/heads/liwi-staging-ghost-fail\n"
+        "prunable gitdir file points to non-existent location\n"
+    )
+    refs_out = f"main\t{old_ts}\nliwi-staging-ghost-fail\t{old_ts}\n"
+
+    def _fake_run_git(
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        timeout: float = 30.0,
+    ) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["rev-parse", "--abbrev-ref"]:
+            return subprocess.CompletedProcess(args, 0, stdout="main\n", stderr="")
+        if args == ["worktree", "list", "--porcelain"]:
+            return subprocess.CompletedProcess(args, 0, stdout=porcelain_out, stderr="")
+        if args == ["worktree", "prune"]:
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="fatal: prune lock error")
+        if args[:1] == ["for-each-ref"]:
+            return subprocess.CompletedProcess(args, 0, stdout=refs_out, stderr="")
+        if args[:2] == ["branch", "-D"]:
+            raise AssertionError("Must not delete branch of unpruned worktree")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(manager, "_run_git", _fake_run_git)
+
+    try:
+        summary = manager.prune_stale_worktrees(max_age_seconds=0)
+        assert summary["pruned_worktrees"] == []
+        assert summary["pruned_branches"] == []
+        assert str(ghost_wt.resolve()) in summary["skipped"]
+        assert "branch:liwi-staging-ghost-fail" in summary["skipped"]
+        assert any("prune lock error" in err for err in summary["errors"])
+    finally:
+        manager.shutdown()
+
+
+
 
