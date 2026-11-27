@@ -3265,12 +3265,10 @@ class DashboardController:
             limit=limit,
             db_path=db_path,
         )
-        if status is not None and str(status).strip().lower() == "lista" and scope is None:
-            pending_count = len(solutions)
-        else:
-            pending_count = len(
-                error_triage.list_triage_solutions(status="lista", db_path=db_path)
-            )
+        pending_count = error_triage.count_triage_solutions(
+            status="lista",
+            db_path=db_path,
+        )
         return _scrub_value(
             {
                 "ok": True,
@@ -3292,8 +3290,9 @@ class DashboardController:
             )
         except KeyError as exc:
             raise ProjectNotFoundError(str(exc)) from exc
-        pending_count = len(
-            error_triage.list_triage_solutions(status="lista", db_path=db_path)
+        pending_count = error_triage.count_triage_solutions(
+            status="lista",
+            db_path=db_path,
         )
         return _scrub_value(
             {
@@ -7891,6 +7890,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <button id="triage-solution-dismiss-btn" class="btn btn-sm" type="button" aria-label="Descartar solución" title="Descartar solución">✕ Descartar</button>
         </div>
       </div>
+      <div id="triage-solutions-feedback" class="muted" style="font-size:0.78rem; display:none;"></div>
     </div>
   </div>
 
@@ -16086,10 +16086,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const solutionsBannerEl = document.getElementById('triage-solutions-banner');
       const solutionsCountEl = document.getElementById('triage-solutions-count');
       const solutionsSummaryEl = document.getElementById('triage-solutions-summary');
+      const solutionsFeedbackEl = document.getElementById('triage-solutions-feedback');
       const solutionApproveBtn = document.getElementById('triage-solution-approve-btn');
       const solutionDismissBtn = document.getElementById('triage-solution-dismiss-btn');
       let currentTicket = null;
       let currentSolution = null;
+      let solutionDecisionPending = false;
 
       function showBannerFeedback(msg) {
         if (!feedbackEl) return;
@@ -16217,6 +16219,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         });
       }
 
+      function showSolutionsFeedback(msg) {
+        if (!solutionsFeedbackEl) return;
+        solutionsFeedbackEl.textContent = String(msg || '');
+        solutionsFeedbackEl.style.display = msg ? 'block' : 'none';
+      }
+
       function renderTriageSolutions(solutions, pendingCount) {
         const list = Array.isArray(solutions) ? solutions : [];
         const total = Number.isFinite(Number(pendingCount)) ? Number(pendingCount) : list.length;
@@ -16226,13 +16234,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         if (!solutionsBannerEl) return;
         if (!currentSolution || total <= 0) {
+          showSolutionsFeedback('');
           solutionsBannerEl.style.display = 'none';
           return;
         }
         if (solutionsSummaryEl) {
           const title = String(currentSolution.title || currentSolution.raw_error || 'Solución propuesta').trim();
           const fix = String(currentSolution.proposed_fix || '').trim();
-          solutionsSummaryEl.textContent = fix ? (title + ' — ' + fix) : title;
+          const occ = Number(currentSolution.occurrences || 1);
+          const occLabel = occ > 1 ? (' (×' + String(occ) + ')') : '';
+          solutionsSummaryEl.textContent = (fix ? (title + ' — ' + fix) : title) + occLabel;
         }
         solutionsBannerEl.style.display = 'flex';
       }
@@ -16245,15 +16256,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       async function submitTriageSolutionDecision(decision) {
-        if (!currentSolution) return;
+        if (!currentSolution || solutionDecisionPending) return;
+        solutionDecisionPending = true;
+        if (solutionApproveBtn) solutionApproveBtn.disabled = true;
+        if (solutionDismissBtn) solutionDismissBtn.disabled = true;
         try {
           await apiFetch('/api/triage/solutions/' + encodeURIComponent(String(currentSolution.id)) + '/decision', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ decision }),
           });
+          showSolutionsFeedback('');
           await refreshTriageSolutions();
-        } catch (_) {}
+        } catch (err) {
+          showSolutionsFeedback('No se pudo guardar la decisión: ' + (err && err.message ? err.message : ''));
+        } finally {
+          solutionDecisionPending = false;
+          if (solutionApproveBtn) solutionApproveBtn.disabled = false;
+          if (solutionDismissBtn) solutionDismissBtn.disabled = false;
+        }
       }
 
       if (solutionApproveBtn) {

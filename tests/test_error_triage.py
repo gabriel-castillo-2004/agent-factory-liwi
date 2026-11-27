@@ -615,6 +615,13 @@ def test_error_triage_solution_listing_and_decision_helpers(tmp_path: Path) -> N
     assert error_triage.list_triage_solutions(status="lista", db_path=db_path) == []
     assert len(error_triage.list_triage_solutions(status="encolada", db_path=db_path)) == 1
     assert len(error_triage.list_triage_solutions(status="descartada", db_path=db_path)) == 1
+    assert error_triage.count_triage_solutions(db_path=db_path) == 2
+    assert error_triage.count_triage_solutions(status="lista", db_path=db_path) == 0
+    assert error_triage.count_triage_solutions(status="encolada", db_path=db_path) == 1
+    assert error_triage.count_triage_solutions(status="descartada", scope="factory", db_path=db_path) == 1
+
+    with pytest.raises(ValueError):
+        error_triage.count_triage_solutions(status="invalido", db_path=db_path)
 
     with pytest.raises(KeyError):
         error_triage.decide_triage_solution(99999, "aprobada", db_path=db_path)
@@ -705,6 +712,16 @@ def test_dashboard_triage_solutions_endpoints_and_ui_block(tmp_path: Path) -> No
         assert payload_f["pending_count"] == 2
         assert {item["id"] for item in payload_f["solutions"]} == {sol_a["id"], sol_b["id"]}
 
+        # 2b) Truncated list (?status=lista&limit=1) still reports exact pending_count == 2
+        code_lim, payload_lim = _http_json(f"{base_url}/api/triage/solutions?status=lista&limit=1")
+        assert code_lim == 200
+        assert len(payload_lim["solutions"]) == 1
+        assert payload_lim["pending_count"] == 2
+
+        # 2c) Non-integer limit returns 400
+        code_bad_lim, _ = _http_json(f"{base_url}/api/triage/solutions?limit=abc")
+        assert code_bad_lim == 400
+
         # 3) Invalid status filter returns 400
         code_bad_st, _ = _http_json(f"{base_url}/api/triage/solutions?status=estado_desconocido")
         assert code_bad_st == 400
@@ -748,13 +765,20 @@ def test_dashboard_triage_solutions_endpoints_and_ui_block(tmp_path: Path) -> No
         assert code_404 == 404
         assert "error" in err_404
 
-        # 7) Invalid decision or invalid ID returns 400
+        # 7) Invalid decision, missing decision, or invalid ID returns 400
         code_400_dec, _ = _http_json(
             f"{base_url}/api/triage/solutions/{sol_a['id']}/decision",
             method="POST",
             body={"decision": "invalida"},
         )
         assert code_400_dec == 400
+
+        code_400_missing, _ = _http_json(
+            f"{base_url}/api/triage/solutions/{sol_a['id']}/decision",
+            method="POST",
+            body={},
+        )
+        assert code_400_missing == 400
 
         code_400_id, _ = _http_json(
             f"{base_url}/api/triage/solutions/not-an-int/decision",
@@ -763,12 +787,13 @@ def test_dashboard_triage_solutions_endpoints_and_ui_block(tmp_path: Path) -> No
         )
         assert code_400_id == 400
 
-        # 8) Dashboard HTML includes compact Auto-Triage solutions block & counter
+        # 8) Dashboard HTML includes compact Auto-Triage solutions block, counter, & feedback
         with opener.open(f"{base_url}/", timeout=5.0) as html_resp:
             assert html_resp.status == 200
             html_text = html_resp.read().decode("utf-8")
         assert 'id="triage-solutions-banner"' in html_text
         assert 'id="triage-solutions-count"' in html_text
+        assert 'id="triage-solutions-feedback"' in html_text
         assert "/api/triage/solutions" in html_text
     finally:
         server.shutdown()

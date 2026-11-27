@@ -25,7 +25,9 @@ from agent_factory.ports.runner import CommandTimeoutError, Runner
 from agent_factory.recovery_agent import _parse_json_dict_loose
 from agent_factory.secrets import redact_secrets
 from agent_factory.telemetry import (
+    TRIAGE_VALID_STATUSES,
     _resolve_db_path,
+    init_telemetry_db,
     update_triage_solution,
     upsert_triage_error,
 )
@@ -764,6 +766,46 @@ def list_triage_solutions(
         limit=limit,
         db_path=db_path,
     )
+
+
+def count_triage_solutions(
+    *,
+    status: str | None = None,
+    scope: str | None = None,
+    db_path: Path | str | None = None,
+) -> int:
+    """Return exact count of Auto-Triage solutions matching optional status/scope filters."""
+    clean_status: str | None = None
+    if status is not None:
+        clean_status = str(status).strip().lower()
+        if clean_status not in TRIAGE_VALID_STATUSES:
+            raise ValueError(
+                f"Estado de Auto-Triage inválido: {status!r}. "
+                f"Valores válidos: {sorted(TRIAGE_VALID_STATUSES)}"
+            )
+    clean_scope = str(scope).strip().lower() if scope is not None and str(scope).strip() else None
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if clean_status is not None:
+        clauses.append("status = ?")
+        params.append(clean_status)
+    if clean_scope is not None:
+        clauses.append("scope = ?")
+        params.append(clean_scope)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    resolved = _resolve_db_path(db_path)
+    init_telemetry_db(db_path=resolved)
+    conn = sqlite3.connect(str(resolved), timeout=5.0)
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM triage_solutions {where_sql};",
+            tuple(params),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+    finally:
+        conn.close()
 
 
 def get_triage_solution(
