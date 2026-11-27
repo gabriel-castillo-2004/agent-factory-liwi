@@ -1113,11 +1113,17 @@ class FactorySelfImprover:
                         )
                         queue_triggered = bool(resume_res.get("resumed"))
                     except Exception as exc:  # noqa: BLE001
+                        redacted_exc = self._redact(str(exc) or type(exc).__name__)
                         logging.getLogger(__name__).warning(
                             "Queue resume after quota recovery failed safely: %s",
-                            self._redact(str(exc)),
+                            redacted_exc,
                         )
-                        resume_res = {"ok": False, "resumed": False, "error": self._redact(str(exc))}
+                        record_safe_incident(
+                            stage="quota_recovery_resume",
+                            raw_error=redacted_exc,
+                            db_path=telemetry_db,
+                        )
+                        resume_res = {"ok": False, "resumed": False, "error": redacted_exc}
             return {
                 "ok": True,
                 "recovered": True,
@@ -1555,12 +1561,27 @@ class FactorySelfImprover:
         self._touch_idea_heartbeat(idea_id, "Verificando calidad (ruff)", db_path=telemetry_db)
         ruff_cmd = [*self._resolve_venv_tool("ruff"), "check", "src", "tests"]
         ruff_t0 = time.monotonic()
-        ruff_res = self.runner.run(
-            ruff_cmd,
-            cwd=self.repo_root,
-            timeout_seconds=self.verify_timeout_seconds,
-            env=ws_env,
-        )
+        try:
+            ruff_res = self.runner.run(
+                ruff_cmd,
+                cwd=self.repo_root,
+                timeout_seconds=self.verify_timeout_seconds,
+                env=ws_env,
+            )
+        except Exception as exc:
+            ruff_ms = max(0.0, (time.monotonic() - ruff_t0) * 1000.0)
+            is_to = isinstance(exc, (CommandTimeoutError, TimeoutError))
+            record_safe_event(
+                component="self_improver",
+                stage="verify_ruff",
+                command="ruff check src tests",
+                duration_ms=ruff_ms,
+                exit_code=124 if is_to else 1,
+                timed_out=is_to,
+                error_text=self._redact(str(exc) or type(exc).__name__),
+                db_path=telemetry_db,
+            )
+            raise
         ruff_ms = max(0.0, (time.monotonic() - ruff_t0) * 1000.0)
         if ruff_res.exit_code != 0:
             tail = (ruff_res.stdout or ruff_res.stderr or "ruff check failed").strip()[-1200:]
@@ -1612,12 +1633,30 @@ class FactorySelfImprover:
                             title=clean_title,
                             started_at=started_at,
                         )
-                        pre_res = self.runner.run(
-                            [*self._resolve_venv_tool("pytest"), "-q", "--no-cov", *non_dash_tests],
-                            cwd=self.repo_root,
-                            timeout_seconds=self.verify_timeout_seconds,
-                            env=ws_env,
-                        )
+                        pre_cmd_label = f"pytest -q --no-cov {' '.join(non_dash_tests)}"
+                        pre_t0 = time.monotonic()
+                        try:
+                            pre_res = self.runner.run(
+                                [*self._resolve_venv_tool("pytest"), "-q", "--no-cov", *non_dash_tests],
+                                cwd=self.repo_root,
+                                timeout_seconds=self.verify_timeout_seconds,
+                                env=ws_env,
+                            )
+                        except Exception as exc:
+                            pre_ms = max(0.0, (time.monotonic() - pre_t0) * 1000.0)
+                            is_to = isinstance(exc, (CommandTimeoutError, TimeoutError))
+                            record_safe_event(
+                                component="self_improver",
+                                stage="verify_pytest",
+                                command=pre_cmd_label,
+                                duration_ms=pre_ms,
+                                exit_code=124 if is_to else 1,
+                                timed_out=is_to,
+                                error_text=self._redact(str(exc) or type(exc).__name__),
+                                db_path=telemetry_db,
+                            )
+                            raise
+                        pre_ms = max(0.0, (time.monotonic() - pre_t0) * 1000.0)
                         if pre_res.exit_code != 0:
                             raw_pre = (
                                 "\n".join(
@@ -1630,7 +1669,24 @@ class FactorySelfImprover:
                                 self._redact(raw_pre),
                                 max_chars=max(200, 2500 - len(pre_prefix)),
                             )
+                            record_safe_event(
+                                component="self_improver",
+                                stage="verify_pytest",
+                                command=pre_cmd_label,
+                                duration_ms=pre_ms,
+                                exit_code=pre_res.exit_code,
+                                error_text=pre_compact,
+                                db_path=telemetry_db,
+                            )
                             return False, f"{pre_prefix}{pre_compact}"
+                        record_safe_event(
+                            component="self_improver",
+                            stage="verify_pytest",
+                            command=pre_cmd_label,
+                            duration_ms=pre_ms,
+                            exit_code=0,
+                            db_path=telemetry_db,
+                        )
                     pytest_args = [
                         "-q",
                         "--no-cov",
@@ -1659,15 +1715,30 @@ class FactorySelfImprover:
             db_path=telemetry_db,
         )
         pytest_cmd = [*self._resolve_venv_tool("pytest"), *pytest_args]
-        pytest_t0 = time.monotonic()
-        pytest_res = self.runner.run(
-            pytest_cmd,
-            cwd=self.repo_root,
-            timeout_seconds=self.verify_timeout_seconds,
-            env=ws_env,
-        )
-        pytest_ms = max(0.0, (time.monotonic() - pytest_t0) * 1000.0)
         pytest_cmd_label = f"pytest {' '.join(pytest_args)}"
+        pytest_t0 = time.monotonic()
+        try:
+            pytest_res = self.runner.run(
+                pytest_cmd,
+                cwd=self.repo_root,
+                timeout_seconds=self.verify_timeout_seconds,
+                env=ws_env,
+            )
+        except Exception as exc:
+            pytest_ms = max(0.0, (time.monotonic() - pytest_t0) * 1000.0)
+            is_to = isinstance(exc, (CommandTimeoutError, TimeoutError))
+            record_safe_event(
+                component="self_improver",
+                stage="verify_pytest",
+                command=pytest_cmd_label,
+                duration_ms=pytest_ms,
+                exit_code=124 if is_to else 1,
+                timed_out=is_to,
+                error_text=self._redact(str(exc) or type(exc).__name__),
+                db_path=telemetry_db,
+            )
+            raise
+        pytest_ms = max(0.0, (time.monotonic() - pytest_t0) * 1000.0)
         if pytest_res.exit_code != 0:
             raw_pytest = (
                 "\n".join(
@@ -2343,6 +2414,13 @@ class IdeaQueueWorker:
             return True
         return bool(quota_snapshot.get("is_exhausted") and self._is_autonomous_enabled())
 
+    def _resolve_telemetry_db_path(self) -> Path | str | None:
+        if self.db_path is not None:
+            return self.db_path
+        if self._improver is not None:
+            return self._improver._resolve_telemetry_db_path()
+        return None
+
     def drain_once(self) -> dict[str, Any]:
         """Execute at most one queued idea sequentially, updating heartbeat and handling 429/retries."""
         from agent_factory.error_triage import is_quota_429_error
@@ -2373,12 +2451,22 @@ class IdeaQueueWorker:
             return {"status": "empty", "processed": False}
 
         idea_id = int(idea["id"])
+        idea_title = redact_secrets(str(idea.get("title") or f"idea-{idea_id}").strip())[:100]
+        telemetry_db = self._resolve_telemetry_db_path()
+        drain_started = self.clock.now()
         with self._cond:
             self._busy = True
             self._active_idea_id = idea_id
             self._current_step = "Iniciando ejecución en cola"
             self._cond.notify_all()
 
+        record_safe_event(
+            component="self_improver",
+            stage="queue_idea_start",
+            command=idea_title,
+            duration_ms=0,
+            db_path=telemetry_db,
+        )
         try:
             start_idea_execution(
                 idea_id,
@@ -2396,10 +2484,12 @@ class IdeaQueueWorker:
                         str(raw_res.get("technical_detail") or raw_res.get("error") or "")
                     )
                 ):
-                    err_text = str(
-                        raw_res.get("technical_detail")
-                        or raw_res.get("error")
-                        or "RESOURCE_EXHAUSTED 429"
+                    err_text = redact_secrets(
+                        str(
+                            raw_res.get("technical_detail")
+                            or raw_res.get("error")
+                            or "RESOURCE_EXHAUSTED 429"
+                        )
                     )
                     if not self.quota_meter.is_cooldown_active(now=self.clock.now()):
                         self.quota_meter.record_429_pause(err_text, now=self.clock.now())
@@ -2411,6 +2501,16 @@ class IdeaQueueWorker:
                         clear_heartbeat=True,
                         db_path=self.db_path,
                         now=self.clock.now(),
+                    )
+                    duration_ms = max(0.0, (self.clock.now() - drain_started).total_seconds() * 1000.0)
+                    record_safe_event(
+                        component="self_improver",
+                        stage="queue_idea_finish",
+                        command=idea_title,
+                        duration_ms=duration_ms,
+                        exit_code=429,
+                        error_text=err_text,
+                        db_path=telemetry_db,
                     )
                     return {"status": "quota_pause", "processed": True, "idea_id": idea_id}
                 ok = bool(raw_res.get("ok", raw_res.get("applied", True)))
@@ -2439,19 +2539,48 @@ class IdeaQueueWorker:
                     db_path=self.db_path,
                     now=self.clock.now(),
                 )
+                duration_ms = max(0.0, (self.clock.now() - drain_started).total_seconds() * 1000.0)
+                record_safe_event(
+                    component="self_improver",
+                    stage="queue_idea_finish",
+                    command=idea_title,
+                    duration_ms=duration_ms,
+                    exit_code=0,
+                    db_path=telemetry_db,
+                )
                 return {"status": "implemented", "processed": True, "idea_id": idea_id}
 
+            redacted_detail = redact_secrets(err_detail)
+            duration_ms = max(0.0, (self.clock.now() - drain_started).total_seconds() * 1000.0)
+            timed_out_flag = (
+                "timeout" in redacted_detail.lower() or "timed out" in redacted_detail.lower()
+            )
             next_retry = int(idea.get("retry_count") or 0) + 1
             if next_retry > self.max_retries:
                 finish_idea_execution(
                     idea_id,
                     status="failed",
                     current_step="",
-                    failure_reason=redact_secrets(err_detail),
+                    failure_reason=redacted_detail,
                     increment_retry=True,
                     clear_heartbeat=True,
                     db_path=self.db_path,
                     now=self.clock.now(),
+                )
+                record_safe_incident(
+                    stage="idea_queue_worker",
+                    raw_error=redacted_detail,
+                    db_path=telemetry_db,
+                )
+                record_safe_event(
+                    component="self_improver",
+                    stage="queue_idea_finish",
+                    command=idea_title,
+                    duration_ms=duration_ms,
+                    exit_code=1,
+                    timed_out=timed_out_flag,
+                    error_text=redacted_detail,
+                    db_path=telemetry_db,
                 )
                 return {"status": "failed", "processed": True, "idea_id": idea_id}
 
@@ -2465,9 +2594,20 @@ class IdeaQueueWorker:
                 db_path=self.db_path,
                 now=self.clock.now(),
             )
+            record_safe_event(
+                component="self_improver",
+                stage="queue_idea_finish",
+                command=idea_title,
+                duration_ms=duration_ms,
+                exit_code=1,
+                timed_out=timed_out_flag,
+                error_text=redacted_detail,
+                db_path=telemetry_db,
+            )
             return {"status": "requeued", "processed": True, "idea_id": idea_id}
         except Exception as exc:  # noqa: BLE001
             err_msg = redact_secrets(str(exc) or type(exc).__name__)
+            duration_ms = max(0.0, (self.clock.now() - drain_started).total_seconds() * 1000.0)
             if is_quota_429_error(err_msg):
                 if not self.quota_meter.is_cooldown_active(now=self.clock.now()):
                     self.quota_meter.record_429_pause(err_msg, now=self.clock.now())
@@ -2479,6 +2619,15 @@ class IdeaQueueWorker:
                     clear_heartbeat=True,
                     db_path=self.db_path,
                     now=self.clock.now(),
+                )
+                record_safe_event(
+                    component="self_improver",
+                    stage="queue_idea_finish",
+                    command=idea_title,
+                    duration_ms=duration_ms,
+                    exit_code=429,
+                    error_text=err_msg,
+                    db_path=telemetry_db,
                 )
                 return {"status": "quota_pause", "processed": True, "idea_id": idea_id}
             next_retry = int(idea.get("retry_count") or 0) + 1
@@ -2492,6 +2641,21 @@ class IdeaQueueWorker:
                 clear_heartbeat=True,
                 db_path=self.db_path,
                 now=self.clock.now(),
+            )
+            record_safe_incident(
+                stage="idea_queue_worker",
+                raw_error=err_msg,
+                db_path=telemetry_db,
+            )
+            record_safe_event(
+                component="self_improver",
+                stage="queue_idea_error",
+                command=idea_title,
+                duration_ms=duration_ms,
+                exit_code=1,
+                timed_out=isinstance(exc, (CommandTimeoutError, TimeoutError)),
+                error_text=err_msg,
+                db_path=telemetry_db,
             )
             return {"status": target_status, "processed": True, "idea_id": idea_id, "error": err_msg}
         finally:
@@ -2557,9 +2721,15 @@ class IdeaQueueWorker:
                 if result.get("processed") and result.get("status") not in {"quota_pause", "empty"}:
                     continue
             except Exception as exc:  # noqa: BLE001
+                redacted_exc = redact_secrets(str(exc) or type(exc).__name__)
                 logging.getLogger(__name__).warning(
                     "IdeaQueueWorker cycle error: %s",
-                    redact_secrets(str(exc)),
+                    redacted_exc,
+                )
+                record_safe_incident(
+                    stage="idea_queue_loop",
+                    raw_error=redacted_exc,
+                    db_path=self._resolve_telemetry_db_path(),
                 )
             if self._stop_event.is_set():
                 break
@@ -2574,9 +2744,15 @@ class IdeaQueueWorker:
                         self._last_result = probe_res
                         self._cond.notify_all()
                 except Exception as exc:  # noqa: BLE001
+                    redacted_exc = redact_secrets(str(exc) or type(exc).__name__)
                     logging.getLogger(__name__).warning(
                         "IdeaQueueWorker quota probe error: %s",
-                        redact_secrets(str(exc)),
+                        redacted_exc,
+                    )
+                    record_safe_incident(
+                        stage="quota_probe_loop",
+                        raw_error=redacted_exc,
+                        db_path=self._resolve_telemetry_db_path(),
                     )
                 continue
             self._wakeup_event.clear()

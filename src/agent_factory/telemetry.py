@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -402,11 +403,16 @@ def record_safe_event(
 ) -> int | None:
     """Fail-safe wrapper around record_execution_event that silences SQLite/IO/runtime errors."""
     try:
+        try:
+            dur_val = float(duration_ms)
+            safe_duration_ms = dur_val if math.isfinite(dur_val) and dur_val >= 0.0 else 0.0
+        except (TypeError, ValueError):
+            safe_duration_ms = 0.0
         return record_execution_event(
             component=component,
             stage=stage,
             command=command,
-            duration_ms=duration_ms,
+            duration_ms=safe_duration_ms,
             exit_code=exit_code,
             timed_out=timed_out,
             error_signature=error_signature,

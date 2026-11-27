@@ -1220,3 +1220,234 @@ def test_record_incident_and_event_apply_classify_error_code_and_preserve_legacy
         "explicit_custom_code": 1,
         "preserved_event_code": 1,
     }
+
+
+def test_record_safe_event_normalizes_non_finite_duration_ms(tmp_path: Path) -> None:
+    """record_safe_event clamps NaN/inf/negative durations to 0 instead of dropping the event."""
+    db_path = tmp_path / "non_finite_duration.db"
+
+    ev_nan = record_safe_event(
+        component="self_improver",
+        stage="queue_idea_finish",
+        command="nan_test",
+        duration_ms=float("nan"),
+        exit_code=0,
+        db_path=db_path,
+    )
+    ev_inf = record_safe_event(
+        component="self_improver",
+        stage="queue_idea_finish",
+        command="inf_test",
+        duration_ms=float("inf"),
+        exit_code=0,
+        db_path=db_path,
+    )
+    assert isinstance(ev_nan, int) and ev_nan > 0
+    assert isinstance(ev_inf, int) and ev_inf > ev_nan
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        durations = [
+            row[0]
+            for row in conn.execute(
+                "SELECT duration_ms FROM execution_events ORDER BY id ASC;"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+    assert durations == [0, 0]
+
+
+def test_idea_queue_worker_records_live_telemetry_and_survives_telemetry_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IdeaQueueWorker.drain_once records start/finish/error events and incidents in temp DB without breaking on telemetry failures."""
+    from datetime import UTC, timedelta
+
+    import agent_factory.telemetry as telemetry_mod
+    from agent_factory import idea_engine
+    from agent_factory.self_improver import IdeaQueueWorker
+
+    class _StepClock:
+        def __init__(self, start: datetime) -> None:
+            self._now = start
+
+        def now(self) -> datetime:
+            return self._now
+
+        def sleep(self, seconds: float) -> None:
+            self._now = self._now + timedelta(seconds=float(seconds))
+
+    db_path = tmp_path / "queue_live_telemetry.db"
+    clock = _StepClock(datetime(2026, 11, 27, 10, 0, 0, tzinfo=UTC))
+
+    saved = idea_engine.save_ideas(
+        [
+            {
+                "title": "Mejora cola verde",
+                "category": "Observabilidad",
+                "impact": "Alto",
+                "simple_description": "Caso exitoso.",
+                "technical_prompt": "Aplica mejora verde.",
+            },
+            {
+                "title": "Mejora cola excepcion",
+                "category": "Estabilidad",
+                "impact": "Alto",
+                "simple_description": "Caso con excepcion.",
+                "technical_prompt": "Aplica mejora que lanza error.",
+            },
+            {
+                "title": "Mejora cola sin telemetria",
+                "category": "Observabilidad",
+                "impact": "Medio",
+                "simple_description": "Caso con fallo de telemetria.",
+                "technical_prompt": "Aplica mejora aun si telemetria falla.",
+            },
+        ],
+        source="auto",
+        db_path=db_path,
+    )
+    for item in saved:
+        idea_engine.update_idea_status(int(item["id"]), "queued", db_path=db_path)
+
+    outcomes: list[str] = ["ok", "boom", "ok"]
+
+    def _fake_executor(idea: dict[str, Any]) -> dict[str, Any]:
+        del idea
+        clock.sleep(0.25)
+        mode = outcomes.pop(0)
+        if mode == "boom":
+            raise RuntimeError("SyntaxError: invalid syntax token=ghp_1234567890abcdefghij1234567890abcd")
+        return {"ok": True, "applied": True}
+
+    worker = IdeaQueueWorker(
+        db_path=db_path,
+        executor=_fake_executor,
+        max_retries=0,
+        clock=clock,
+    )
+
+    # 1. Success path records queue_idea_start + queue_idea_finish (exit_code=0, duration_ms=250)
+    res_ok = worker.drain_once()
+    assert res_ok["status"] == "implemented"
+
+    # 2. Exception path records queue_idea_start + queue_idea_error + redacted incident
+    res_err = worker.drain_once()
+    assert res_err["status"] == "failed"
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        events = conn.execute(
+            "SELECT component, stage, command, duration_ms, exit_code, error_signature "
+            "FROM execution_events ORDER BY id ASC;"
+        ).fetchall()
+        assert len(events) == 4
+        assert all(row["component"] == "self_improver" for row in events)
+        assert [row["stage"] for row in events] == [
+            "queue_idea_start",
+            "queue_idea_finish",
+            "queue_idea_start",
+            "queue_idea_error",
+        ]
+        assert events[1]["exit_code"] == 0
+        assert events[1]["duration_ms"] == 250
+        assert events[3]["exit_code"] == 1
+        assert events[3]["duration_ms"] == 250
+        assert events[3]["error_signature"] == "syntax_or_lint"
+
+        incidents = conn.execute(
+            "SELECT stage, error_signature, raw_error FROM incidents ORDER BY id ASC;"
+        ).fetchall()
+        assert len(incidents) == 1
+        assert incidents[0]["stage"] == "idea_queue_worker"
+        assert incidents[0]["error_signature"] == "syntax_or_lint"
+        assert "ghp_1234567890abcdefghij1234567890abcd" not in incidents[0]["raw_error"]
+        assert "[REDACTED]" in incidents[0]["raw_error"]
+    finally:
+        conn.close()
+
+    # 3. Telemetry failure NEVER breaks IdeaQueueWorker.drain_once
+    def _broken_record(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("simulated disk full during queue drain")
+
+    monkeypatch.setattr(telemetry_mod, "record_execution_event", _broken_record)
+    monkeypatch.setattr(telemetry_mod, "record_incident", _broken_record)
+
+    res_still_ok = worker.drain_once()
+    assert res_still_ok["status"] == "implemented"
+
+
+def test_verification_gate_records_timeout_telemetry_before_raising(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_verification_gate records timed_out verify_pytest event when pytest raises CommandTimeoutError."""
+    import subprocess
+    from collections.abc import Mapping, Sequence
+
+    from agent_factory.adapters.subprocess_runner import SubprocessRunner
+    from agent_factory.ports.runner import CommandResult, CommandTimeoutError
+    from agent_factory.self_improver import FactorySelfImprover
+
+    repo_root = tmp_path / "repo_verify_timeout"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "TestFactory"], cwd=repo_root, check=True)
+    subprocess.run(["git", "config", "user.email", "factory@local"], cwd=repo_root, check=True)
+    (repo_root / "src" / "agent_factory").mkdir(parents=True, exist_ok=True)
+    (repo_root / "tests").mkdir(parents=True, exist_ok=True)
+    (repo_root / "src" / "agent_factory" / "sample.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo_root / "tests" / "test_sample.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo_root, check=True)
+    subprocess.run(["git", "commit", "-m", "chore: seed"], cwd=repo_root, check=True, capture_output=True)
+
+    telemetry_db = tmp_path / "verify_timeout_tel.db"
+    monkeypatch.setenv("AGENT_FACTORY_TELEMETRY_DB", str(telemetry_db))
+    real_runner = SubprocessRunner(default_timeout_seconds=15.0)
+
+    class _TimeoutVerifyRunner(SubprocessRunner):
+        def run(
+            self,
+            command: Sequence[str],
+            cwd: Path,
+            timeout_seconds: float = 30.0,
+            env: Mapping[str, str] | None = None,
+        ) -> CommandResult:
+            exe_stem = Path(command[0]).stem.lower()
+            if exe_stem == "agy":
+                (repo_root / "src" / "agent_factory" / "sample.py").write_text("VALUE = 2\n", encoding="utf-8")
+                return CommandResult(exit_code=0, stdout="ok")
+            if exe_stem == "ruff":
+                return CommandResult(exit_code=0, stdout="All checks passed!")
+            if exe_stem == "pytest":
+                raise CommandTimeoutError("pytest -q timed out after 900s")
+            return real_runner.run(command, cwd, timeout_seconds=timeout_seconds, env=env)
+
+    improver = FactorySelfImprover(
+        db_path=tmp_path / "verify_to_factory.db",
+        repo_root=repo_root,
+        uploads_dir=tmp_path / "verify_to_uploads",
+        runner=_TimeoutVerifyRunner(),
+        restart_fn=lambda _code: None,
+        restart_delay_seconds=0.01,
+    )
+
+    with pytest.raises(CommandTimeoutError, match="timed out"):
+        improver.apply_proposal("Actualiza sample", proposal_title="Timeout en pytest")
+
+    conn = sqlite3.connect(str(telemetry_db))
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT stage, exit_code, timed_out, error_signature FROM execution_events "
+            "WHERE stage = 'verify_pytest' ORDER BY id ASC;"
+        ).fetchall()
+        assert len(rows) == 1
+        assert rows[0]["exit_code"] == 124
+        assert rows[0]["timed_out"] == 1
+        assert rows[0]["error_signature"] == "test_timeout"
+    finally:
+        conn.close()

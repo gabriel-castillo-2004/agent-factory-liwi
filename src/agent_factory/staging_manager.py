@@ -1136,8 +1136,8 @@ class StagingManager:
                         current_step="Preparando .liwi-staging",
                         db_path=task_db_path,
                     )
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    logging.getLogger(__name__).debug("start_idea_execution skipped: %s", exc)
 
             worktree_path: Path | None = None
             try:
