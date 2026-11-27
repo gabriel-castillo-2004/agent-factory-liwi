@@ -60,10 +60,12 @@ _WORKSPACE_EXTERNAL_ERROR_RE = re.compile(
     r"Git push failed|Merge failed|Smoke Test HTTP|pytest)",
     re.IGNORECASE,
 )
-_PYTEST_FAILED_NODE_RE = re.compile(r"(?:^|\s)FAILED\s+(tests[\\/][^\r\n]+)")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PYTEST_PROGRESS_SUFFIX_RE = re.compile(r"\s+\[\s*\d+%\]\s*$")
+_PYTEST_FAILED_NODE_RE = re.compile(r"(?:^|\s)FAILED\s+((?:\.[\\/])?tests[\\/][^\r\n]+)")
 _PYTEST_SUMMARY_LINE_RE = re.compile(
-    r"(?:short test summary info|^\s*(?:FAILED|ERROR)\s+tests[\\/]|"
-    r"^\s*=*\s*\d+\s+failed\b|\b\d+\s+failed,\s+\d+\s+passed\b)",
+    r"(?:short test summary info|^\s*(?:FAILED|ERROR)\s+(?:\.[\\/])?tests[\\/]|"
+    r"^\s*=*\s*\d+\s+(?:failed|errors?)\b|\b\d+\s+failed,\s+\d+\s+passed\b)",
     re.IGNORECASE,
 )
 _PYTEST_ASSERTION_LINE_RE = re.compile(
@@ -480,23 +482,30 @@ def extract_failed_pytest_nodes(output: str) -> list[str]:
     """Extract unique pytest node IDs from 'FAILED tests/...' lines preserving first-seen order."""
     if not output or not isinstance(output, str):
         return []
+    cleaned = _ANSI_ESCAPE_RE.sub("", output)
     nodes: list[str] = []
     seen: set[str] = set()
-    for line in output.splitlines():
+    for line in cleaned.splitlines():
         match = _PYTEST_FAILED_NODE_RE.search(line)
         if not match:
             continue
         raw_node = match.group(1).strip()
         if " - " in raw_node:
             raw_node = raw_node.split(" - ", 1)[0].strip()
+        raw_node = _PYTEST_PROGRESS_SUFFIX_RE.sub("", raw_node).strip()
         if not raw_node:
             continue
         if "::" in raw_node:
             path_part, rest = raw_node.split("::", 1)
             norm_path = path_part.replace("\\", "/")
+            while norm_path.startswith("./"):
+                norm_path = norm_path[2:]
             node = f"{norm_path}::{rest}"
         else:
-            node = raw_node.replace("\\", "/")
+            norm_path = raw_node.replace("\\", "/")
+            while norm_path.startswith("./"):
+                norm_path = norm_path[2:]
+            node = norm_path
         if node and node not in seen:
             seen.add(node)
             nodes.append(node)
@@ -545,7 +554,7 @@ def compact_pytest_failure_output(output: str, max_chars: int = 2500) -> str:
     limit = int(max_chars)
     if limit <= 0 or not output or not isinstance(output, str):
         return ""
-    clean = output.strip()
+    clean = _ANSI_ESCAPE_RE.sub("", output).strip()
     if not clean:
         return ""
     if len(clean) <= limit:
@@ -596,7 +605,12 @@ def compact_pytest_failure_output(output: str, max_chars: int = 2500) -> str:
         summary_full = "\n".join(summary_lines)
         if assertion_lines or non_summary_lines:
             detail_source = assertion_lines if assertion_lines else non_summary_lines
-            summary_budget = min(len(summary_full), max(1, avail // 2))
+            detail_full_len = len("\n".join(detail_source))
+            summary_budget = min(
+                len(summary_full),
+                avail,
+                max(1, avail // 2, avail - detail_full_len),
+            )
             summary_part = (
                 summary_full
                 if len(summary_full) <= summary_budget

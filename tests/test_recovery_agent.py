@@ -773,3 +773,61 @@ def test_recovery_agent_workspace_fix_prompt_compacts_pytest_output_and_suggests
         assert "NOISE_LOG_LINE_100" not in prompt
     finally:
         store.close()
+
+
+def test_extract_failed_pytest_nodes_strips_ansi_progress_and_dot_slash_prefix() -> None:
+    """extract_failed_pytest_nodes strips ANSI codes, progress percentages, and leading './' before deduplicating."""
+    raw = (
+        "\x1b[31mFAILED\x1b[0m tests/test_ansi.py::test_color - AssertionError: bad color\n"
+        "FAILED ./tests/test_ansi.py::test_color [ 50%]\n"
+        "FAILED .\\tests\\test_sub\\test_win.py::test_path [100%]\n"
+        "FAILED tests/test_sub/test_win.py::test_path - ValueError: dup\n"
+        "FAILED tests/test_param.py::test_case[my param] [ 75%]\n"
+    )
+    assert extract_failed_pytest_nodes(raw) == [
+        "tests/test_ansi.py::test_color",
+        "tests/test_sub/test_win.py::test_path",
+        "tests/test_param.py::test_case[my param]",
+    ]
+
+
+def test_compact_pytest_failure_output_strips_ansi_preserves_error_summary_and_uses_spare_budget() -> None:
+    """compact_pytest_failure_output strips ANSI codes, preserves error-count summaries, and reallocates unused assertion budget to failure summaries."""
+    ansi_noise = "\n".join(f"\x1b[32mPASSED\x1b[0m tests/test_ok.py::test_{i}" for i in range(60))
+    short_assertion = (
+        "\x1b[31m>       assert value == 1\x1b[0m\n"
+        "\x1b[31mE       AssertionError: assert 2 == 1\x1b[0m\n"
+        "tests/test_err.py:12: AssertionError"
+    )
+    multi_failed_summary = (
+        "=========================== short test summary info ============================\n"
+        "FAILED tests/test_err.py::test_first - AssertionError: assert 2 == 1\n"
+        "FAILED tests/test_err.py::test_second - RuntimeError: second failure\n"
+        "FAILED tests/test_err.py::test_third - RuntimeError: third failure\n"
+        "FAILED tests/test_err.py::test_fourth - RuntimeError: fourth failure\n"
+        "========================= 4 failed, 1 error in 1.23s ========================="
+    )
+    raw = f"{ansi_noise}\n{short_assertion}\n{multi_failed_summary}"
+
+    # Total assertion + marker + full summary fits in 650 chars if spare assertion budget is reallocated to summary
+    compacted = compact_pytest_failure_output(raw, max_chars=650)
+    assert len(compacted) <= 650
+    assert "\x1b[" not in compacted
+    assert "truncad" in compacted.lower()
+    assert "E       AssertionError: assert 2 == 1" in compacted
+    assert "FAILED tests/test_err.py::test_first" in compacted
+    assert "FAILED tests/test_err.py::test_fourth" in compacted
+    assert "4 failed, 1 error in 1.23s" in compacted
+
+    # Error-only pytest summary without 'failed' keyword is also preserved
+    err_only = (
+        "\n".join(f"INFO setup noise line {i} " + ("z" * 40) for i in range(40))
+        + "\nE   ImportError: cannot import name 'missing'\n"
+        + "ERROR tests/test_collect.py\n"
+        + "========================= 1 error in 0.42s ========================="
+    )
+    compacted_err = compact_pytest_failure_output(err_only, max_chars=300)
+    assert len(compacted_err) <= 300
+    assert "ImportError: cannot import name 'missing'" in compacted_err
+    assert "1 error in 0.42s" in compacted_err
+
