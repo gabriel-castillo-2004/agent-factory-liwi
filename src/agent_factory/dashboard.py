@@ -2304,7 +2304,12 @@ class DashboardController:
 
         explicit_url = str(base_url).strip() if isinstance(base_url, str) and base_url.strip() else None
         if explicit_url is not None:
-            visual_qa_agent._validate_local_staging_url(explicit_url)
+            try:
+                visual_qa_agent._validate_local_staging_url(explicit_url)
+            except ValueError as exc:
+                raise ValueError(
+                    redact_secrets(str(exc), extra_secrets=self.secrets_to_redact)
+                ) from exc
 
         with self._lock:
             mgr = self._staging_manager
@@ -2324,7 +2329,7 @@ class DashboardController:
         if mgr is not None:
             try:
                 staging_status = self.get_self_improve_staging_status()
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 if explicit_url is None:
                     return _scrub_value(
                         visual_qa_agent._build_skipped_staging_qa_payload(
@@ -2341,8 +2346,24 @@ class DashboardController:
                 if isinstance(cand, str) and cand.strip():
                     staging_url = cand.strip()
                     break
+            if explicit_url is None and staging_url is not None:
+                try:
+                    visual_qa_agent._validate_local_staging_url(staging_url)
+                except ValueError as exc:
+                    return _scrub_value(
+                        visual_qa_agent._build_skipped_staging_qa_payload(
+                            reason="staging_unavailable",
+                            detail=f"La URL reportada por staging no es una vista local válida: {exc}",
+                            base_url="",
+                            timeout_seconds=eff_timeout,
+                        ),
+                        self.secrets_to_redact,
+                    )
             raw_wt = getattr(mgr, "worktree_path", None)
-            pending_count = int(staging_status.get("pending_count") or 0)
+            try:
+                pending_count = int(staging_status.get("pending_count") or 0)
+            except (TypeError, ValueError):
+                pending_count = 0
             staging_uninitialized = staging_status.get("initialized") is False
             worktree_missing = isinstance(raw_wt, Path) and not raw_wt.is_dir() and pending_count <= 0
             if explicit_url is None and staging_url is None and (staging_uninitialized or worktree_missing):

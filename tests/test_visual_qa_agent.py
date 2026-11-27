@@ -1248,3 +1248,201 @@ def test_staging_visual_qa_rejects_non_finite_timeout(tmp_path: Path) -> None:
             )
     finally:
         store.close()
+
+
+def test_summarize_staging_visual_qa_handles_non_finite_scores_and_malformed_fields() -> None:
+    from agent_factory import visual_qa_agent
+
+    # 1) Non-finite explicit score (NaN / Inf) falls back to deterministic penalty calculation
+    nan_summary = visual_qa_agent.summarize_staging_visual_qa(
+        {
+            "ok": True,
+            "skipped": False,
+            "score": float("nan"),
+            "screenshot_path": "/tmp/staging_nan.png",
+            "geometry_checks": [
+                {
+                    "viewport": "mobile",
+                    "state": "home",
+                    "has_horizontal_overflow": True,
+                    "overflow_px": "bad",
+                    "scroll_width": float("nan"),
+                    "client_width": None,
+                    "overlaps": [
+                        {
+                            "a": "button#a",
+                            "b": "button#b",
+                            "overlap_width": "bad",
+                            "overlap_height": float("inf"),
+                        }
+                    ],
+                }
+            ],
+            "console_errors": 123,
+            "page_errors": 456,
+            "http_errors": 789,
+            "viewports_audited": 42,
+        },
+        base_url="http://127.0.0.1:8123",
+        timeout_seconds=10.0,
+    )
+
+    assert nan_summary["status"] == "issues_found"
+    # Hand-computed expected score (INV-23): 100 - 15 (overflow) - 10 (overlap) = 75
+    assert nan_summary["score"] == 75
+    assert nan_summary["screenshot_path"] == "/tmp/staging_nan.png"
+    assert nan_summary["viewports_audited"] == []
+    assert [item["kind"] for item in nan_summary["issues"]] == [
+        "horizontal_overflow",
+        "overlap",
+    ]
+
+    inf_summary = visual_qa_agent.summarize_staging_visual_qa(
+        {
+            "ok": True,
+            "skipped": False,
+            "score": float("inf"),
+            "screenshot_path": None,
+        },
+        base_url="http://127.0.0.1:8123",
+        timeout_seconds=10.0,
+    )
+    assert inf_summary["status"] == "passed"
+    assert inf_summary["score"] == 100
+    assert inf_summary["issues"] == []
+    assert inf_summary["screenshot_path"] is None
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_staging_visual_qa_endpoint_degrades_safely_on_staging_errors_and_redacts_invalid_urls(
+    tmp_path: Path,
+) -> None:
+    invoked_count = 0
+
+    def _mock_qa(**kwargs: Any) -> dict[str, Any]:
+        nonlocal invoked_count
+        invoked_count += 1
+        return {
+            "ok": True,
+            "skipped": False,
+            "reason": "completed",
+            "base_url": kwargs["base_url"],
+            "screenshot_path": "/tmp/staging_ok.png",
+            "viewports_audited": ["desktop"],
+            "console_errors": [],
+            "page_errors": [],
+            "http_errors": [],
+            "geometry_checks": [],
+        }
+
+    class _ValueErrorStagingManager:
+        def get_staging_status(self) -> dict[str, Any]:
+            raise ValueError("corrupted staging ref")
+
+        def shutdown(self, timeout: float = 5.0) -> None:
+            _ = timeout
+
+    class _MalformedPendingStagingManager:
+        def get_staging_status(self) -> dict[str, Any]:
+            return {
+                "pending_count": "not-a-number",
+                "commits": [],
+                "is_building": False,
+                "queue_size": 0,
+                "last_error": None,
+                "current_task": None,
+            }
+
+        def shutdown(self, timeout: float = 5.0) -> None:
+            _ = timeout
+
+    # 1) ValueError from staging status degrades safely to status='skipped'
+    store1 = SqliteEventStore(db_path=tmp_path / "val_err_staging.db")
+    server1, thread1, base_url1 = start_dashboard_server(
+        orchestrator=Orchestrator(store=store1, llm=FakeLLM()),
+        port=0,
+        staging_manager=_ValueErrorStagingManager(),  # type: ignore[arg-type]
+        visual_qa_runner=_mock_qa,
+    )
+    try:
+        code1, payload1 = _post_json(f"{base_url1}/api/staging/visual-qa", {})
+    finally:
+        server1.shutdown()
+        server1.server_close()
+        thread1.join(timeout=2.0)
+        store1.close()
+
+    assert code1 == 200
+    assert invoked_count == 0
+    assert payload1["status"] == "skipped"
+    assert payload1["score"] is None
+    assert payload1["issues"] == []
+    assert payload1["screenshot_path"] is None
+    assert payload1["reason"] == "staging_unavailable"
+
+    # 2) Non-loopback staging_url reported internally by staging_status degrades safely to skipped
+    store2 = SqliteEventStore(db_path=tmp_path / "remote_staging_url.db")
+    remote_mgr = _FakeStagingManager(pending_count=1, staging_url="https://remote.example.com")
+    server2, thread2, base_url2 = start_dashboard_server(
+        orchestrator=Orchestrator(store=store2, llm=FakeLLM()),
+        port=0,
+        staging_manager=remote_mgr,  # type: ignore[arg-type]
+        visual_qa_runner=_mock_qa,
+    )
+    try:
+        code2, payload2 = _post_json(f"{base_url2}/api/staging/visual-qa", {})
+    finally:
+        server2.shutdown()
+        server2.server_close()
+        thread2.join(timeout=2.0)
+        store2.close()
+
+    assert code2 == 200
+    assert invoked_count == 0
+    assert payload2["status"] == "skipped"
+    assert payload2["score"] is None
+    assert payload2["issues"] == []
+    assert payload2["screenshot_path"] is None
+    assert payload2["reason"] == "staging_unavailable"
+
+    # 3) Malformed pending_count does not crash; invalid port / embedded creds in explicit base_url rejected safely
+    store3 = SqliteEventStore(db_path=tmp_path / "malformed_pending.db")
+    secret_val = "STAGING_SECRET_TOKEN_9911"
+    server3, thread3, base_url3 = start_dashboard_server(
+        orchestrator=Orchestrator(store=store3, llm=FakeLLM()),
+        port=0,
+        staging_manager=_MalformedPendingStagingManager(),  # type: ignore[arg-type]
+        visual_qa_runner=_mock_qa,
+        secrets_to_redact=(secret_val,),
+    )
+    try:
+        code3, payload3 = _post_json(f"{base_url3}/api/staging/visual-qa", {})
+        code_bad_port, payload_bad_port = _post_json(
+            f"{base_url3}/api/staging/visual-qa",
+            {"base_url": "http://127.0.0.1:99999"},
+        )
+        code_creds, payload_creds = _post_json(
+            f"{base_url3}/api/staging/visual-qa",
+            {"base_url": f"http://admin:{secret_val}@127.0.0.1:8123"},
+        )
+    finally:
+        server3.shutdown()
+        server3.server_close()
+        thread3.join(timeout=2.0)
+        store3.close()
+
+    assert code3 == 200
+    assert invoked_count == 1
+    assert payload3["status"] == "passed"
+    assert payload3["score"] == 100
+    assert payload3["issues"] == []
+    assert payload3["screenshot_path"] == "/tmp/staging_ok.png"
+
+    assert code_bad_port == 400
+    assert "error" in payload_bad_port
+
+    assert code_creds == 400
+    assert "error" in payload_creds
+    assert secret_val not in payload_creds["error"]
+

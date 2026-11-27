@@ -131,7 +131,7 @@ def _validate_base_url(base_url: str) -> str:
     parsed = urllib.parse.urlparse(clean)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(
-            f"base_url inválida {base_url!r}; debe comenzar con http:// o https://."
+            f"base_url inválida {redact_secrets(clean)!r}; debe comenzar con http:// o https://."
         )
     return clean
 
@@ -140,10 +140,24 @@ def _validate_local_staging_url(base_url: str) -> str:
     """Validate that a staging preview URL uses http(s) on a local loopback host (INV-22)."""
     clean = _validate_base_url(base_url)
     parsed = urllib.parse.urlparse(clean)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            "base_url de staging no debe contener credenciales embebidas."
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            f"Puerto inválido en base_url de staging: {redact_secrets(clean)!r}."
+        ) from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(
+            f"Puerto fuera de rango en base_url de staging: {redact_secrets(clean)!r}."
+        )
     hostname = (parsed.hostname or "").strip().lower()
     if hostname not in _LOOPBACK_HOSTS:
         raise ValueError(
-            f"base_url de staging debe apuntar a loopback local (127.0.0.1/localhost), recibido: {base_url!r}."
+            f"base_url de staging debe apuntar a loopback local (127.0.0.1/localhost), recibido: {redact_secrets(clean)!r}."
         )
     return clean
 
@@ -925,6 +939,30 @@ def _normalize_screenshot_path(raw_value: Any) -> str | None:
     return None
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return default
+        return int(value)
+    if isinstance(value, int):
+        return value
+    try:
+        parsed = float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return int(parsed)
+
+
+def _iter_mappings(value: Any) -> list[Mapping[str, Any]]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return []
+    return [item for item in value if isinstance(item, Mapping)]
+
+
 def summarize_staging_visual_qa(
     raw_result: Mapping[str, Any] | None,
     *,
@@ -952,11 +990,12 @@ def summarize_staging_visual_qa(
     raw_status = str(raw_result.get("status") or "").strip().lower()
     raw_reason = str(raw_result.get("reason") or "").strip()
     raw_detail = str(raw_result.get("detail") or "").strip()
-    viewports = [
-        str(vp)
-        for vp in (raw_result.get("viewports_audited") or [])
-        if isinstance(vp, str) and vp.strip()
-    ]
+    raw_viewports = raw_result.get("viewports_audited")
+    viewports = (
+        [str(vp) for vp in raw_viewports if isinstance(vp, str) and vp.strip()]
+        if isinstance(raw_viewports, Sequence) and not isinstance(raw_viewports, (str, bytes))
+        else []
+    )
 
     skip_reasons = {
         "playwright_unavailable",
@@ -981,60 +1020,52 @@ def summarize_staging_visual_qa(
     issues: list[dict[str, Any]] = []
     penalty = 0
 
-    for item in raw_result.get("page_errors") or ():
-        if isinstance(item, Mapping):
-            issues.append(
-                {
-                    "kind": "page_error",
-                    "severity": "high",
-                    "viewport": str(item.get("viewport") or "unknown"),
-                    "state": str(item.get("state") or "home"),
-                    "message": redact_secrets(str(item.get("message") or "JS pageerror")),
-                }
-            )
-            penalty += 25
+    for item in _iter_mappings(raw_result.get("page_errors")):
+        issues.append(
+            {
+                "kind": "page_error",
+                "severity": "high",
+                "viewport": str(item.get("viewport") or "unknown"),
+                "state": str(item.get("state") or "home"),
+                "message": redact_secrets(str(item.get("message") or "JS pageerror")),
+            }
+        )
+        penalty += 25
 
-    for item in raw_result.get("http_errors") or ():
-        if isinstance(item, Mapping):
-            try:
-                http_status = int(item.get("status") or 0)
-            except (TypeError, ValueError):
-                http_status = 0
-            method = str(item.get("method") or "GET").upper()
-            url = redact_secrets(str(item.get("url") or ""))
-            issues.append(
-                {
-                    "kind": "http_error",
-                    "severity": "high" if http_status >= 500 else "medium",
-                    "viewport": str(item.get("viewport") or "unknown"),
-                    "state": str(item.get("state") or "home"),
-                    "message": f"HTTP {http_status} {method} {url}".strip(),
-                }
-            )
-            penalty += 20
+    for item in _iter_mappings(raw_result.get("http_errors")):
+        http_status = _safe_int(item.get("status"), 0)
+        method = str(item.get("method") or "GET").upper()
+        url = redact_secrets(str(item.get("url") or ""))
+        issues.append(
+            {
+                "kind": "http_error",
+                "severity": "high" if http_status >= 500 else "medium",
+                "viewport": str(item.get("viewport") or "unknown"),
+                "state": str(item.get("state") or "home"),
+                "message": f"HTTP {http_status} {method} {url}".strip(),
+            }
+        )
+        penalty += 20
 
-    for item in raw_result.get("console_errors") or ():
-        if isinstance(item, Mapping):
-            issues.append(
-                {
-                    "kind": "console_error",
-                    "severity": "medium",
-                    "viewport": str(item.get("viewport") or "unknown"),
-                    "state": str(item.get("state") or "home"),
-                    "message": redact_secrets(str(item.get("message") or "JS console.error")),
-                }
-            )
-            penalty += 15
+    for item in _iter_mappings(raw_result.get("console_errors")):
+        issues.append(
+            {
+                "kind": "console_error",
+                "severity": "medium",
+                "viewport": str(item.get("viewport") or "unknown"),
+                "state": str(item.get("state") or "home"),
+                "message": redact_secrets(str(item.get("message") or "JS console.error")),
+            }
+        )
+        penalty += 15
 
-    for check in raw_result.get("geometry_checks") or ():
-        if not isinstance(check, Mapping):
-            continue
+    for check in _iter_mappings(raw_result.get("geometry_checks")):
         vp = str(check.get("viewport") or "unknown")
         st = str(check.get("state") or "home")
         if bool(check.get("has_horizontal_overflow")):
-            overflow_px = int(check.get("overflow_px", 0) or 0)
-            scroll_w = int(check.get("scroll_width", 0) or 0)
-            client_w = int(check.get("client_width", 0) or 0)
+            overflow_px = _safe_int(check.get("overflow_px"), 0)
+            scroll_w = _safe_int(check.get("scroll_width"), 0)
+            client_w = _safe_int(check.get("client_width"), 0)
             issues.append(
                 {
                     "kind": "horizontal_overflow",
@@ -1048,48 +1079,43 @@ def summarize_staging_visual_qa(
                 }
             )
             penalty += 15
-        raw_overlaps = check.get("overlaps")
-        if isinstance(raw_overlaps, Sequence) and not isinstance(raw_overlaps, (str, bytes)):
-            for ov in raw_overlaps:
-                if not isinstance(ov, Mapping):
-                    continue
-                el_a = str(ov.get("a") or "elemento A")
-                el_b = str(ov.get("b") or "elemento B")
-                ow = int(ov.get("overlap_width", 0) or 0)
-                oh = int(ov.get("overlap_height", 0) or 0)
-                issues.append(
-                    {
-                        "kind": "overlap",
-                        "severity": "medium",
-                        "viewport": vp,
-                        "state": st,
-                        "message": f"Solapamiento visual entre {el_a} y {el_b} ({ow}x{oh}px)",
-                    }
-                )
-                penalty += 10
+        for ov in _iter_mappings(check.get("overlaps")):
+            el_a = str(ov.get("a") or "elemento A")
+            el_b = str(ov.get("b") or "elemento B")
+            ow = _safe_int(ov.get("overlap_width"), 0)
+            oh = _safe_int(ov.get("overlap_height"), 0)
+            issues.append(
+                {
+                    "kind": "overlap",
+                    "severity": "medium",
+                    "viewport": vp,
+                    "state": st,
+                    "message": f"Solapamiento visual entre {el_a} y {el_b} ({ow}x{oh}px)",
+                }
+            )
+            penalty += 10
 
-    raw_explicit_issues = raw_result.get("issues")
-    if isinstance(raw_explicit_issues, Sequence) and not isinstance(
-        raw_explicit_issues, (str, bytes)
-    ):
-        for item in raw_explicit_issues:
-            if isinstance(item, Mapping):
-                sev = str(item.get("severity") or "medium").strip().lower()
-                if sev not in {"high", "medium", "low"}:
-                    sev = "medium"
-                issues.append(
-                    {
-                        "kind": str(item.get("kind") or "visual_issue"),
-                        "severity": sev,
-                        "viewport": str(item.get("viewport") or "unknown"),
-                        "state": str(item.get("state") or "home"),
-                        "message": redact_secrets(str(item.get("message") or "")),
-                    }
-                )
-                penalty += 15 if sev == "high" else (10 if sev == "medium" else 5)
+    for item in _iter_mappings(raw_result.get("issues")):
+        sev = str(item.get("severity") or "medium").strip().lower()
+        if sev not in {"high", "medium", "low"}:
+            sev = "medium"
+        issues.append(
+            {
+                "kind": str(item.get("kind") or "visual_issue"),
+                "severity": sev,
+                "viewport": str(item.get("viewport") or "unknown"),
+                "state": str(item.get("state") or "home"),
+                "message": redact_secrets(str(item.get("message") or "")),
+            }
+        )
+        penalty += 15 if sev == "high" else (10 if sev == "medium" else 5)
 
     raw_score = raw_result.get("score")
-    if not isinstance(raw_score, bool) and isinstance(raw_score, (int, float)):
+    if (
+        not isinstance(raw_score, bool)
+        and isinstance(raw_score, (int, float))
+        and math.isfinite(raw_score)
+    ):
         score = max(0, min(100, int(raw_score)))
     else:
         score = max(0, min(100, 100 - penalty))
