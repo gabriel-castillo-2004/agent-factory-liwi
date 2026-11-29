@@ -9605,5 +9605,13 @@ def test_project_detail_cache_and_recover_stale_implementing_ideas(tmp_path: Pat
         store.close()
 
 
+def test_dashboard_html_architecture_contract_and_parallel_agents_markers() -> None:
+    from agent_factory.dashboard import DASHBOARD_HTML
+
+    assert "agentes en paralelo" in DASHBOARD_HTML
+    assert "Patrón de Arquitectura" in DASHBOARD_HTML
+    assert "architecture_contract" in DASHBOARD_HTML
+
+
 
 

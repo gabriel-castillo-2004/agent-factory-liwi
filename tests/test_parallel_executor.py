@@ -564,3 +564,84 @@ class TestParallelWorktreeExecutor:
         assert "top_secret_xyz123" not in report.subtasks[0].error
         assert "[REDACTED]" in report.subtasks[0].error
         assert len(_list_worktrees(repo_root)) == 1
+
+
+class TestArchitectureContractAndAntiSpaghetti:
+    def test_validate_architecture_and_spaghetti_rules_flags_monolith_and_coupling(
+        self, tmp_path: Path
+    ) -> None:
+        from agent_factory.parallel_executor import validate_architecture_and_spaghetti_rules
+
+        ws = tmp_path / "ws"
+        (ws / "app").mkdir(parents=True)
+        (ws / "app" / "services.py").write_text("def run_logic() -> int:\n    return 1\n", encoding="utf-8")
+        long_body = "\n".join(f"    x_{i} = {i}" for i in range(95))
+        (ws / "app" / "routes.py").write_text(
+            "import sqlite3\n\n"
+            "def handle_request():\n"
+            "    conn = sqlite3.connect('db.sqlite')\n"
+            f"{long_body}\n"
+            "    return conn\n",
+            encoding="utf-8",
+        )
+        res = validate_architecture_and_spaghetti_rules(
+            ws,
+            file_ownership={"backend": ["app/services.py"]},
+            touched_by_role={"backend": ["app/routes.py"]},
+            max_function_lines=90,
+        )
+        assert res["ok"] is False
+        joined = "\n".join(v["detail"] for v in res["violations"])
+        assert "handle_request" in joined
+        assert "SQLite/subprocesos" in joined
+        assert "app/routes.py" in joined
+
+    def test_partition_contract_layers_and_parallel_merge(self, tmp_path: Path) -> None:
+        from agent_factory.domain.models import ArchitectureContract, FileSpec, Plan
+        from agent_factory.parallel_executor import partition_contract_layers
+
+        repo_root = _init_temp_git_repo(
+            tmp_path / "repo",
+            {"README.md": "init\n"},
+        )
+        contract = ArchitectureContract(
+            pattern="modular-layered",
+            interface_contract={"endpoints": ["/api/items"], "html_ids": ["items-list"]},
+            file_ownership={
+                "backend": ["app/api.py", "app/services.py"],
+                "frontend": ["static/app.js"],
+                "tests": ["tests/test_app.py"],
+            },
+        )
+        plan = Plan(
+            project_id="proj-arch",
+            summary="Layered app",
+            rationale="Modular layered architecture",
+            template_id="custom-webapp",
+            files=[
+                FileSpec(path="app/api.py", purpose="API routes", contract="GET /api/items"),
+                FileSpec(path="app/services.py", purpose="Business logic", contract="list_items()"),
+                FileSpec(path="static/app.js", purpose="Frontend UI", contract="#items-list"),
+                FileSpec(path="tests/test_app.py", purpose="Unit tests", contract="test_items"),
+            ],
+            architecture_contract=contract,
+        )
+        subtasks = partition_contract_layers(plan)
+        assert [s.task_id for s in subtasks] == ["backend", "frontend", "tests"]
+        assert "modular-layered" in subtasks[0].instructions
+
+        def layer_worker(subtask: ParallelSubtask, wt_path: Path, agent_tag: str) -> tuple[bool, str]:
+            for rel in subtask.owned_files:
+                target = wt_path / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(f"# {subtask.task_id} by {agent_tag}\n", encoding="utf-8")
+            return True, f"{subtask.task_id} done"
+
+        executor = ParallelWorktreeExecutor(repo_root, max_workers=3)
+        report = executor.execute(subtasks, layer_worker)
+        assert report.succeeded is True
+        assert len(report.merged_branches) == 3
+        assert (repo_root / "app/api.py").exists()
+        assert (repo_root / "static/app.js").exists()
+        assert (repo_root / "tests/test_app.py").exists()
+        assert len(_list_worktrees(repo_root)) == 1

@@ -356,6 +356,7 @@ class DashboardController:
                 "stage": str(stage or "").strip(),
                 "agents_count": agents_count,
             }
+        self._invalidate_projects_cache(project_id)
 
     def mark_stopped(self, project_id: str) -> None:
         """Unregister project_id from active running tasks."""
@@ -364,6 +365,7 @@ class DashboardController:
             self._active_ops.pop(project_id, None)
             self._project_threads.pop(project_id, None)
             no_active = not self._active_projects
+        self._invalidate_projects_cache(project_id)
         if no_active and self.model_resolver is not None:
             clear_fn = getattr(self.model_resolver, "clear_active_activity", None)
             if callable(clear_fn):
@@ -484,6 +486,7 @@ class DashboardController:
                             elif cur_op is None:
                                 self._project_threads.pop(project_id, None)
                             no_active = not self._active_projects
+                        self._invalidate_projects_cache(project_id)
                         if no_active and self.model_resolver is not None:
                             clear_fn = getattr(self.model_resolver, "clear_active_activity", None)
                             if callable(clear_fn):
@@ -779,10 +782,11 @@ class DashboardController:
 
         validate_project_id(project_id)
         now_mono = time.monotonic()
-        with self._detail_cache_lock:
-            cached = self._detail_cache.get(project_id)
-            if cached is not None and (now_mono - cached[0]) < 3.0:
-                return dict(cached[1])
+        if project_id not in self._active_projects:
+            with self._detail_cache_lock:
+                cached = self._detail_cache.get(project_id)
+                if cached is not None and (now_mono - cached[0]) < 3.0:
+                    return dict(cached[1])
         events = self.orchestrator.store.get_events(project_id)
         if not events:
             raise ProjectNotFoundError(f"Project '{project_id}' not found")
@@ -891,6 +895,7 @@ class DashboardController:
                 )
             except (ApprovalError, IllegalTransition, ValueError) as exc:
                 raise ProjectConflictError(str(exc)) from exc
+            self._invalidate_projects_cache(project_id)
 
             background_started = False
             if self.build_worker is not None or self.template_scaffold is not None:
@@ -1970,6 +1975,7 @@ class DashboardController:
                 )
             except (ValueError, IllegalTransition, SandboxViolationError) as exc:
                 raise ProjectConflictError(str(exc)) from exc
+            self._invalidate_projects_cache(project_id)
 
             if self.build_worker is not None and self.build_worker.queue is not None:
                 self.build_worker.queue.remove(project_id)
@@ -10071,9 +10077,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             '</div>'
           : '';
         const agentsCount = Number(st.agents_count || (isDeliveredBusy ? 2 : 1));
-        const agentsText = agentsCount === 2
-          ? '2 agentes colaborando'
-          : (agentsCount > 1 ? (agentsCount + ' agentes colaborando') : '1 agente trabajando');
+        const rawDetail = String(st.activity_detail || '').trim();
+        const agentsText = (agentsCount > 1 && rawDetail.toLowerCase().indexOf('agentes en paralelo') !== -1)
+          ? rawDetail
+          : (agentsCount === 2
+            ? '2 agentes colaborando'
+            : (agentsCount > 2 ? (agentsCount + ' agentes en paralelo') : '1 agente trabajando'));
         const agentsPill = '<span class="model-pill">' + escapeHtml(agentsText) + '</span>';
         const modelPill = st.active_model
           ? '<span class="model-pill tech-only">Modelo: ' + escapeHtml(st.active_model) + '</span>'
@@ -10982,6 +10991,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const simpleTestsHtml = testsList.map((t) =>
             '<li>✓ ' + escapeHtml(t.description) + '</li>'
           ).join('');
+          let archHtml = '';
+          if (plan.architecture_contract && typeof plan.architecture_contract === 'object') {
+            const ac = plan.architecture_contract;
+            const ownership = ac.file_ownership || {};
+            const ownerItems = Object.keys(ownership)
+              .filter(role => Array.isArray(ownership[role]) && ownership[role].length > 0)
+              .map(role => '<li><strong>' + escapeHtml(role) + ':</strong> ' + ownership[role].map(f => '<code>' + escapeHtml(f) + '</code>').join(', ') + '</li>')
+              .join('');
+            archHtml =
+              '<div class="plan-summary tech-only" style="margin-top:8px;">' +
+                '<strong>Patrón de Arquitectura:</strong> <span class="badge badge-info">' + escapeHtml(ac.pattern || 'modular-layered') + '</span>' +
+                (ownerItems ? '<ul class="plan-list" style="margin-top:6px;">' + ownerItems + '</ul>' : '') +
+              '</div>';
+          }
           planHtml =
             '<div class="plan-summary"><strong>Resumen:</strong> ' + escapeHtml(plan.summary) + '</div>' +
             (plan.rationale ? '<div class="plan-summary tech-only"><strong>Justificación:</strong> ' + escapeHtml(plan.rationale) + '</div>' : '') +
@@ -10989,6 +11012,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               '<span class="badge badge-info">Plantilla: ' + escapeHtml(plan.template_id) + '</span>' +
               '<span class="badge badge-info">Target: ' + escapeHtml(plan.deployment_target) + '</span>' +
             '</div>' +
+            archHtml +
             '<div class="simple-only">' +
               '<h4 style="margin:14px 0 8px 0;">Verificaciones: ' + testsList.length + ' comprobaciones automáticas ✓</h4>' +
               '<ul style="padding-left:20px; font-size:0.92rem;">' + simpleTestsHtml + '</ul>' +

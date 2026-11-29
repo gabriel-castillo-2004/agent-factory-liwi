@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import os
 import re
 import shutil
@@ -11,11 +13,11 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Literal
+from typing import Any, Literal
 
 from agent_factory.adapters.agy_cli_adapter import build_sanitized_cli_env
 from agent_factory.adapters.subprocess_runner import SubprocessRunner
@@ -1072,3 +1074,159 @@ class ParallelWorktreeExecutor:
                 wt_base,
                 git_env,
             )
+
+
+def validate_architecture_and_spaghetti_rules(
+    workspace_dir: Path | str,
+    *,
+    file_ownership: Mapping[str, Sequence[str]] | None = None,
+    touched_by_role: Mapping[str, Sequence[str]] | None = None,
+    max_function_lines: int = 90,
+) -> dict[str, Any]:
+    """Static gate verifying disjoint file_ownership and anti-spaghetti modularity rules."""
+    ws_root = Path(workspace_dir).resolve()
+    violations: list[dict[str, str]] = []
+
+    # 1. File ownership enforcement
+    if file_ownership and touched_by_role:
+        for role, touched_list in touched_by_role.items():
+            allowed = {normalize_owned_path(p).lower() for p in file_ownership.get(role, ())}
+            for rel in touched_list:
+                norm_rel = normalize_owned_path(rel)
+                if allowed and norm_rel.lower() not in allowed:
+                    violations.append(
+                        {
+                            "rule": "file_ownership",
+                            "role": str(role),
+                            "file": norm_rel,
+                            "detail": f"Rol '{role}' modificó '{norm_rel}' fuera de su file_ownership.",
+                        }
+                    )
+
+    # 2. Anti-spaghetti AST checks on Python source files
+    py_files = [
+        p
+        for p in ws_root.rglob("*.py")
+        if not any(
+            seg in p.parts
+            for seg in (".git", ".venv", "venv", "node_modules", "__pycache__", "tests")
+        )
+    ]
+    has_service_layer = any(
+        any(tok in p.stem.lower() for tok in ("service", "store", "repo", "db", "storage", "persistence"))
+        for p in py_files
+    )
+
+    for py_path in py_files:
+        rel_str = py_path.relative_to(ws_root).as_posix()
+        try:
+            src = py_path.read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(src, filename=rel_str)
+        except (OSError, SyntaxError):
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end_ln = getattr(node, "end_lineno", None)
+                if end_ln is not None:
+                    fn_len = int(end_ln) - int(node.lineno) + 1
+                    if fn_len > max_function_lines:
+                        violations.append(
+                            {
+                                "rule": "monolithic_function",
+                                "role": "backend",
+                                "file": rel_str,
+                                "detail": (
+                                    f"Función '{node.name}' en {rel_str}:{node.lineno} tiene {fn_len} líneas "
+                                    f"(máximo recomendado: {max_function_lines})."
+                                ),
+                            }
+                        )
+
+        low_name = rel_str.lower()
+        is_route_or_ui = any(tok in low_name for tok in ("route", "router", "handler", "view", "ui", "api", "web"))
+        if has_service_layer and is_route_or_ui:
+            low_src = src.lower()
+            if "sqlite3.connect" in low_src or "subprocess.run" in low_src:
+                violations.append(
+                    {
+                        "rule": "layer_coupling",
+                        "role": "backend",
+                        "file": rel_str,
+                        "detail": (
+                            f"El módulo de rutas/UI '{rel_str}' mezcla acceso directo a SQLite/subprocesos "
+                            "existiendo una capa de servicios/persistencia."
+                        ),
+                    }
+                )
+
+    return {"ok": len(violations) == 0, "violations": violations}
+
+
+def partition_contract_layers(
+    plan: Any,
+    *,
+    target_files: Sequence[str] = (),
+) -> list[ParallelSubtask]:
+    """Partition a Plan into <= 3 disjoint layer subtasks (backend, frontend, tests) with contract context."""
+    contract = getattr(plan, "architecture_contract", None)
+    ownership: dict[str, list[str]] = {}
+    if contract is not None and getattr(contract, "file_ownership", None):
+        for role in ("backend", "frontend", "tests"):
+            paths = [
+                normalize_owned_path(p)
+                for p in contract.file_ownership.get(role, ())
+                if str(p).strip()
+            ]
+            if paths:
+                ownership[role] = paths
+    else:
+        for f in getattr(plan, "files", ()):
+            norm = normalize_owned_path(f.path)
+            low = norm.lower()
+            if low.startswith("tests/") or "/test_" in low or low.endswith("_test.py"):
+                ownership.setdefault("tests", []).append(norm)
+            elif low.endswith((".html", ".css", ".js", ".ts", ".jsx", ".tsx", ".svg")):
+                ownership.setdefault("frontend", []).append(norm)
+            else:
+                ownership.setdefault("backend", []).append(norm)
+
+    if target_files:
+        norm_targets = {normalize_owned_path(t).lower() for t in target_files if str(t).strip()}
+        if len(norm_targets) <= 1:
+            return []
+        ownership = {
+            role: [p for p in paths if p.lower() in norm_targets]
+            for role, paths in ownership.items()
+        }
+        ownership = {k: v for k, v in ownership.items() if v}
+
+    if len(ownership) < 2:
+        return []
+
+    contract_json = (
+        json.dumps(contract.model_dump(mode="json"), ensure_ascii=False)
+        if contract is not None
+        else "{}"
+    )
+    role_labels = {"backend": "Backend", "frontend": "Frontend", "tests": "Tests"}
+    subtasks: list[ParallelSubtask] = []
+    seen_paths: set[str] = set()
+    for role in ("backend", "frontend", "tests"):
+        paths = [p for p in ownership.get(role, ()) if p.lower() not in seen_paths]
+        if not paths:
+            continue
+        seen_paths.update(p.lower() for p in paths)
+        subtasks.append(
+            ParallelSubtask(
+                task_id=role,
+                label=role_labels[role],
+                owned_files=tuple(paths),
+                instructions=(
+                    f"Rol asignado: {role_labels[role]}.\n"
+                    f"Archivos estrictamente permitidos: {', '.join(paths)}.\n"
+                    f"Architecture Contract:\n{contract_json}"
+                ),
+            )
+        )
+    return subtasks if len(subtasks) >= 2 else []

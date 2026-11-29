@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -102,6 +103,14 @@ class FileSpec(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
 
 
+class ArchitectureContract(BaseModel):
+    """Structured architecture pattern, interface contract, and disjoint file ownership map."""
+
+    pattern: str = "modular-layered"
+    interface_contract: dict[str, Any] = Field(default_factory=dict)
+    file_ownership: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class Plan(BaseModel):
     """Master Plan output by the Mediator (Section 5)."""
 
@@ -112,6 +121,7 @@ class Plan(BaseModel):
     acceptance_tests: list[AcceptanceTest] = Field(default_factory=list)
     risks: list[str] = Field(default_factory=list)
     deployment_target: str = "github-pages"
+    architecture_contract: ArchitectureContract | None = None
 
     def compute_hash(self) -> str:
         """Compute deterministic SHA-256 hash of this Plan (INV-05)."""

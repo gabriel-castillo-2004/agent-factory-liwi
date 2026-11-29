@@ -9,7 +9,7 @@ from pydantic import BaseModel, ValidationError
 
 from agent_factory.agents.pragmatist import Pragmatist, PragmatistProposal
 from agent_factory.agents.structuralist import Structuralist, StructuralistCritique
-from agent_factory.domain.models import VALID_TEMPLATES, Plan, Spec
+from agent_factory.domain.models import VALID_TEMPLATES, ArchitectureContract, Plan, Spec
 from agent_factory.domain.states import ProjectState
 from agent_factory.ports.clock import Clock
 from agent_factory.ports.llm import LLM, LLMError
@@ -32,6 +32,32 @@ class DebatePipelineResult(BaseModel):
     llm_calls: int = 0
 
 
+def build_default_architecture_contract(plan: Plan) -> ArchitectureContract:
+    """Derive a disjoint backend/frontend/tests file_ownership contract from plan.files."""
+    ownership: dict[str, list[str]] = {"backend": [], "frontend": [], "tests": []}
+    for f in plan.files:
+        norm = str(f.path).replace("\\", "/").strip()
+        if not norm:
+            continue
+        low = norm.lower()
+        if low.startswith("tests/") or "/test_" in low or low.endswith("_test.py"):
+            ownership["tests"].append(norm)
+        elif low.endswith((".html", ".css", ".js", ".ts", ".jsx", ".tsx", ".svg")):
+            ownership["frontend"].append(norm)
+        else:
+            ownership["backend"].append(norm)
+    filtered = {k: v for k, v in ownership.items() if v}
+    return ArchitectureContract(
+        pattern="modular-layered",
+        interface_contract={
+            "endpoints": [],
+            "json_schemas": {},
+            "html_ids": [],
+        },
+        file_ownership=filtered,
+    )
+
+
 def validate_plan(
     plan: Plan,
     valid_templates: AbstractSet[str] = VALID_TEMPLATES,
@@ -49,6 +75,11 @@ def validate_plan(
     if plan.template_id not in valid_templates:
         raise PlanValidationError(
             f"Mediator rejects plan: template_id '{plan.template_id}' does not exist in catalog"
+        )
+
+    if plan.architecture_contract is None:
+        plan = plan.model_copy(
+            update={"architecture_contract": build_default_architecture_contract(plan)}
         )
 
     return plan
@@ -85,7 +116,10 @@ class Mediator:
                     "reconciling Pragmatist and Structuralist positions. "
                     f"template_id must be exactly one of: {templates_str} (recommended/primary template: 'static-web'). "
                     "acceptance_tests must be non-empty, each containing 'id', 'description', and 'type' (allowed types: 'unit', 'integration', 'e2e'). "
-                    "files must contain 'path', 'purpose', and a non-empty 'contract' for each file."
+                    "files must contain 'path', 'purpose', and a non-empty 'contract' for each file. "
+                    "Also include 'architecture_contract' with 'pattern' (e.g. 'modular-layered'), "
+                    "'interface_contract' (endpoints, json_schemas, html_ids), and disjoint 'file_ownership' "
+                    "mapping roles ('backend', 'frontend', 'tests') to file paths."
                 ),
             },
             {

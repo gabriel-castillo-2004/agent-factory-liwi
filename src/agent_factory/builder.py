@@ -42,8 +42,19 @@ from agent_factory.domain.models import (
 )
 from agent_factory.domain.states import IllegalTransition, ProjectState
 from agent_factory.orchestrator import Orchestrator
+from agent_factory.parallel_executor import (
+    ParallelSubtask,
+    ParallelWorktreeExecutor,
+    partition_contract_layers,
+    validate_architecture_and_spaghetti_rules,
+)
 from agent_factory.ports.clock import Clock
-from agent_factory.ports.code_agent import CodeAgent, CodeAgentError, QuotaExhaustedError
+from agent_factory.ports.code_agent import (
+    CodeAgent,
+    CodeAgentError,
+    CodeAgentResult,
+    QuotaExhaustedError,
+)
 from agent_factory.ports.publisher import RegistryPublisher, RegistryPublishError
 from agent_factory.ports.runner import CommandResult, CommandTimeoutError, Runner
 from agent_factory.ports.vcs import VCS
@@ -1528,6 +1539,35 @@ class BuildWorker:
                 challenge_for_polish=force_polish,
                 extra_secrets=self.secrets_to_redact,
             )
+            dims = getattr(best_report, "dimensions", None)
+            arch_dim = (
+                dims.get("architecture_quality")
+                if isinstance(dims, Mapping)
+                else next(
+                    (
+                        d
+                        for d in (dims or ())
+                        if getattr(d, "dimension", None) == "architecture_quality"
+                    ),
+                    None,
+                )
+            )
+            if arch_dim is not None and (
+                getattr(arch_dim, "score", 100.0) < 85.0
+                or getattr(arch_dim, "findings", None)
+            ):
+                arch_text = " ".join(
+                    str(x) for x in (getattr(arch_dim, "findings", None) or ())
+                ).lower()
+                responsible_role = (
+                    "frontend"
+                    if any(tok in arch_text for tok in ("static/", "html", "css", "js", "ui", "frontend"))
+                    else "backend"
+                )
+                surgical_instructions = (
+                    f"[Responsable de arquitectura: {responsible_role}] "
+                    f"{surgical_instructions}"
+                )
             score_before_round = best_report.global_score
 
             self._report_activity(
@@ -2249,6 +2289,84 @@ class BuildWorker:
                 self._fail_job(project_id, job, exc, failed_state=cur_state)
             raise
 
+    def _run_parallel_layer_build(
+        self,
+        ws_dir: Path,
+        effective_plan: Plan,
+        *,
+        mod_target_files: Sequence[str],
+        effective_failure: str | None,
+        attempt_num: int,
+        active_summary: str,
+        tests_passed_count: int,
+        tests_total_count: int,
+        build_round: int,
+        max_code_rounds: int,
+    ) -> CodeAgentResult | None:
+        """Execute multi-layer builds concurrently in isolated git worktrees.
+
+        Returns a merged CodeAgentResult when >=2 disjoint layers succeed, or None
+        to fall back cleanly to single-worker sequential execution.
+        """
+        if not (ws_dir / ".git").exists():
+            return None
+        subtasks = partition_contract_layers(effective_plan, target_files=mod_target_files)
+        if len(subtasks) < 2:
+            return None
+
+        roles_label = " · ".join(st.label for st in subtasks)
+        self._report_activity(
+            active_summary,
+            agents_count=len(subtasks),
+            stage="BUILDING",
+            detail=f"{len(subtasks)} agentes en paralelo: {roles_label}",
+            tests_passed=tests_passed_count,
+            tests_total=tests_total_count,
+            build_round=build_round,
+            max_rounds=max_code_rounds,
+        )
+
+        def _worker_fn(subtask: ParallelSubtask, wt_path: Path, _tag: str) -> tuple[bool, str]:
+            role_plan = effective_plan.model_copy(
+                update={"files": list(subtask.owned_files) or list(effective_plan.files)}
+            )
+            role_failure = (
+                f"{effective_failure}\n\n{subtask.instructions}"
+                if effective_failure
+                else subtask.instructions
+            )
+            res = self.code_agent.implement_or_fix(
+                wt_path,
+                role_plan,
+                failure_output=role_failure,
+                attempt=attempt_num,
+            )
+            summary = getattr(res, "summary", "") or f"{subtask.label} completado"
+            return True, str(summary)
+
+        executor = ParallelWorktreeExecutor(
+            ws_dir,
+            runner=self.runner,
+            max_workers=3,
+            secrets_to_redact=self.secrets_to_redact,
+        )
+        report = executor.execute(subtasks, worker_fn=_worker_fn)
+        if not report.succeeded:
+            return None
+
+        merged_files: list[str] = []
+        seen: set[str] = set()
+        for sub_res in report.subtasks:
+            for path in sub_res.modified_files:
+                if path not in seen:
+                    seen.add(path)
+                    merged_files.append(path)
+        return CodeAgentResult(
+            files_written=merged_files,
+            summary=f"Ejecución paralela por capas ({roles_label})",
+            model=self._active_code_agent_model(),
+        )
+
     def run_job(
         self,
         project_id: str,
@@ -2445,12 +2563,29 @@ class BuildWorker:
                     f"{effective_failure}\nTarget files to inspect/update: {', '.join(mod_target_files)}"
                 )
             try:
-                impl_result = self.code_agent.implement_or_fix(
-                    ws_dir,
-                    effective_plan,
-                    failure_output=effective_failure,
-                    attempt=attempt_num,
+                impl_result = (
+                    self._run_parallel_layer_build(
+                        ws_dir,
+                        effective_plan,
+                        mod_target_files=mod_target_files,
+                        effective_failure=effective_failure,
+                        attempt_num=attempt_num,
+                        active_summary=active_summary,
+                        tests_passed_count=tests_passed_count,
+                        tests_total_count=tests_total_count,
+                        build_round=build_round,
+                        max_code_rounds=max_code_rounds,
+                    )
+                    if not failing_tests
+                    else None
                 )
+                if impl_result is None:
+                    impl_result = self.code_agent.implement_or_fix(
+                        ws_dir,
+                        effective_plan,
+                        failure_output=effective_failure,
+                        attempt=attempt_num,
+                    )
             except QuotaExhaustedError as err:
                 job.state = JobState.PAUSED_QUOTA
                 job.pause_count += 1
@@ -2779,6 +2914,19 @@ class BuildWorker:
                 if not smoke_passed:
                     continue
 
+            # Static anti-spaghetti & architecture contract gate before quality audit
+            arch_contract = effective_plan.architecture_contract
+            arch_gate = validate_architecture_and_spaghetti_rules(
+                ws_dir,
+                file_ownership=arch_contract.file_ownership if arch_contract else None,
+            )
+            arch_violations = [
+                f"[Arquitectura/{v.get('rule', 'rule')}] {v.get('file', '')}: {v.get('detail', '')}"
+                for v in (arch_gate.get("violations") or [])
+                if isinstance(v, Mapping)
+            ]
+            combined_smoke_findings = tuple(smoke_browser_findings) + tuple(arch_violations)
+
             # Parent Auditor + 6 Sub-Auditors + bounded 2-round quality refinement before delivery
             (
                 quality_report,
@@ -2795,7 +2943,7 @@ class BuildWorker:
                 effective_plan=effective_plan,
                 tests_passed_count=tests_passed_count,
                 tests_total_count=tests_total_count,
-                browser_smoke_findings=smoke_browser_findings,
+                browser_smoke_findings=combined_smoke_findings,
             )
 
             # Local tests, HTTP Smoke Test, and Quality Audit passed! Transition to VERIFYING
