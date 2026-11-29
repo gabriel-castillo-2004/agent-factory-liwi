@@ -11,7 +11,13 @@ from typing import Any
 import pytest
 
 from agent_factory.adapters.fake_llm import FakeLLM
-from agent_factory.agents.quality_auditor import AdversarialCritic, ParentAuditor
+from agent_factory.agents.quality_auditor import (
+    AdversarialCritic,
+    DebateObjection,
+    ParentAuditor,
+    QualityAuditReport,
+    compute_area_weights,
+)
 from agent_factory.domain.models import Spec
 from agent_factory.runtime_runner import BrowserSmokeTestResult, run_browser_smoke_test
 
@@ -345,3 +351,142 @@ def test_run_browser_smoke_test_optional_missing_and_reports_dom_errors_to_criti
     assert "broken-photo.jpg" in critic_prompt
     assert "initApp" in critic_prompt
     assert any("broken-photo.jpg" in f for f in report.dimensions["ux_ui"].findings)
+
+
+def test_audit_and_evaluate_workspace_default_and_scoped_context(tmp_path: Path) -> None:
+    """ParentAuditor.audit_workspace and AdversarialCritic.evaluate_workspace return valid reports with default and explicit context."""
+    ws = tmp_path / "ws_scoped"
+    (ws / "src").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / "src" / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+    (ws / "tests" / "test_app.py").write_text(_full_coverage_tests(), encoding="utf-8")
+
+    spec = Spec(objective="Servicio CLI", users=["Usuario"], features=["Ejecutar tarea"])
+    prior_titles = ["Tema previo 1"]
+    scoped_diff = "diff --git a/app.py b/app.py\n+x = 1"
+
+    # 1. AdversarialCritic.evaluate_workspace with default args and explicit context
+    critic_llm = FakeLLM(responses=[_inflated_scores_payload(), _inflated_scores_payload()])
+    critic = AdversarialCritic(llm=critic_llm)
+
+    default_critic_report = critic.evaluate_workspace("critic-default", ws, spec=spec)
+    assert isinstance(default_critic_report, QualityAuditReport)
+    assert default_critic_report.passed is True
+
+    scoped_critic_report = critic.evaluate_workspace(
+        "critic-scoped",
+        ws,
+        spec=spec,
+        prior_audit_titles=prior_titles,
+        scoped_diff_text=scoped_diff,
+    )
+    assert isinstance(scoped_critic_report, QualityAuditReport)
+    critic_scoped_prompt = str(critic_llm.calls[1]["messages"])
+    assert "Tema previo 1" in critic_scoped_prompt
+    assert "diff --git a/app.py b/app.py" in critic_scoped_prompt
+    assert "+x = 1" in critic_scoped_prompt
+
+    # 2. ParentAuditor.audit_workspace with default args and explicit context
+    auditor_llm = FakeLLM(responses=[_inflated_scores_payload(), _inflated_scores_payload()])
+    auditor = ParentAuditor(llm=auditor_llm)
+
+    default_auditor_report = auditor.audit_workspace("auditor-default", ws, spec=spec)
+    assert isinstance(default_auditor_report, QualityAuditReport)
+    assert default_auditor_report.passed is True
+
+    scoped_auditor_report = auditor.audit_workspace(
+        "auditor-scoped",
+        ws,
+        spec=spec,
+        prior_audit_titles=prior_titles,
+        scoped_diff_text=scoped_diff,
+    )
+    assert isinstance(scoped_auditor_report, QualityAuditReport)
+    auditor_scoped_prompt = str(auditor_llm.calls[1]["messages"])
+    assert "Tema previo 1" in auditor_scoped_prompt
+    assert "diff --git a/app.py b/app.py" in auditor_scoped_prompt
+    assert "+x = 1" in auditor_scoped_prompt
+
+
+def test_review_refinement_diff_forwards_prior_audit_titles(tmp_path: Path) -> None:
+    """ParentAuditor.review_refinement_diff includes prior audit exclusions block with prior_audit_titles in LLM prompt."""
+    ws = tmp_path / "ws_diff_review"
+    (ws / "src").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "tests" / "test_app.py").write_text(_full_coverage_tests(), encoding="utf-8")
+
+    previous_report = QualityAuditReport(
+        global_score=80.0,
+        passed=False,
+        has_ui=False,
+        dimensions={},
+    )
+    prior_objections = [
+        DebateObjection(
+            dimension="robustness",
+            file_path="src/app.py",
+            severity="medium",
+            issue="Validar entrada nula",
+            concrete_fix="Agregar validación explícita",
+        )
+    ]
+    spy_llm = FakeLLM(responses=[_inflated_scores_payload()])
+    auditor = ParentAuditor(llm=spy_llm)
+
+    new_report, resolved_count, diff_summary = auditor.review_refinement_diff(
+        "diff-review",
+        ws,
+        previous_report=previous_report,
+        prior_objections=prior_objections,
+        diff_text="diff --git a/src/app.py b/src/app.py\n+x = 1",
+        prior_audit_titles=["Tema previo 1"],
+    )
+    assert isinstance(new_report, QualityAuditReport)
+    assert resolved_count >= 0
+    assert isinstance(diff_summary, str)
+    prompt_blob = str(spy_llm.calls[0]["messages"])
+    assert "Auditorías / Auto-Mejoras previas ya atendidas o descartadas" in prompt_blob
+    assert "Tema previo 1" in prompt_blob
+
+
+def test_parent_auditor_build_audit_messages_forwards_prior_titles_and_scoped_diff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ParentAuditor._build_audit_messages forwards prior_audit_titles and scoped_diff_text to self.critic._build_audit_messages."""
+    ws = tmp_path / "ws_forward"
+    ws.mkdir(parents=True)
+    auditor = ParentAuditor(llm=FakeLLM(responses=[]))
+    captured: dict[str, Any] = {}
+
+    def _spy_build_audit_messages(
+        project_id: str,
+        workspace_dir: Path,
+        **kwargs: Any,
+    ) -> list[dict[str, str]]:
+        captured["project_id"] = project_id
+        captured["workspace_dir"] = workspace_dir
+        captured.update(kwargs)
+        return [{"role": "user", "content": "ok"}]
+
+    monkeypatch.setattr(auditor.critic, "_build_audit_messages", _spy_build_audit_messages)
+
+    prior_titles = ["Tema previo 1"]
+    scoped_diff = "diff --git a/app.py b/app.py\n+x = 1"
+    messages = auditor._build_audit_messages(
+        "forward-check",
+        ws,
+        has_ui=False,
+        weights=compute_area_weights(False),
+        spec=None,
+        plan=None,
+        test_results={"pytest": True},
+        prior_audit_titles=prior_titles,
+        scoped_diff_text=scoped_diff,
+        extra_secrets=(),
+    )
+
+    assert messages == [{"role": "user", "content": "ok"}]
+    assert captured["prior_audit_titles"] == prior_titles
+    assert captured["scoped_diff_text"] == scoped_diff

@@ -2110,8 +2110,6 @@ class AdversarialCritic:
             version_label=version_label,
             challenge_for_polish=challenge_for_polish,
             browser_smoke_findings=norm_browser,
-            prior_audit_titles=prior_audit_titles,
-            scoped_diff_text=scoped_diff_text,
             extra_secrets=extra_secrets,
         )
 
@@ -2161,6 +2159,7 @@ class AdversarialCritic:
             plan=plan,
             test_results=test_results,
             browser_smoke_findings=norm_browser,
+            prior_audit_titles=prior_audit_titles,
             extra_secrets=extra_secrets,
         )
         llm_dims, explicit_global, summary, raw_objs, explicit_resolved, diff_summary, source = (
@@ -2447,6 +2446,7 @@ class ParentAuditor:
         test_results: Mapping[str, bool] | None,
         browser_smoke_findings: Sequence[str] = (),
         prior_audit_titles: Sequence[str] = (),
+        scoped_diff_text: str | None = None,
         extra_secrets: Sequence[str],
     ) -> list[dict[str, str]]:
         return self.critic._build_audit_messages(
@@ -2458,6 +2458,8 @@ class ParentAuditor:
             plan=plan,
             test_results=test_results,
             browser_smoke_findings=browser_smoke_findings,
+            prior_audit_titles=prior_audit_titles,
+            scoped_diff_text=scoped_diff_text,
             extra_secrets=extra_secrets,
         )
 
