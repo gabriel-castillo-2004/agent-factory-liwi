@@ -3,8 +3,10 @@
 import difflib
 import importlib.util
 import json
+import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -21,6 +23,7 @@ from agent_factory.adapters.agy_cli_adapter import (
 from agent_factory.adapters.model_resolver import ACTIVITY_MESSAGES
 from agent_factory.adapters.subprocess_runner import SubprocessRunner, resolve_executable
 from agent_factory.agents.quality_auditor import (
+    DebateObjection,
     DebateRoundRecord,
     ParentAuditor,
     QualityAuditReport,
@@ -1445,6 +1448,68 @@ class BuildWorker:
             if max_ref_rounds_override is not None
             else self.max_quality_refinement_rounds
         )
+        all_initial_checks_passed = (
+            tests_total_count > 0 and tests_passed_count >= tests_total_count
+        )
+        if max_ref_rounds_override is None and all_initial_checks_passed:
+            try:
+                prior_delivered = any(
+                    ev.type == EventType.PROJECT_DELIVERED
+                    for ev in self.orchestrator.store.get_events(project_id)
+                )
+            except Exception:  # noqa: BLE001
+                prior_delivered = False
+            if prior_delivered:
+                max_ref_rounds = min(max_ref_rounds, 1)
+
+        ckpt_path = ws_dir / ".agent-factory" / "debate_checkpoint.json"
+
+        def _write_debate_ckpt(payload: Mapping[str, Any]) -> None:
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            serialized = json.dumps(dict(payload), ensure_ascii=False, indent=2)
+            tmp_name: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(ckpt_path.parent),
+                    prefix=".debate_checkpoint.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp_f:
+                    tmp_name = tmp_f.name
+                    tmp_f.write(serialized)
+                    tmp_f.flush()
+                    os.fsync(tmp_f.fileno())
+                os.replace(tmp_name, ckpt_path)
+            except OSError:
+                if tmp_name:
+                    try:
+                        Path(tmp_name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        def _load_debate_ckpt() -> dict[str, Any]:
+            if not ckpt_path.is_file():
+                return {}
+            try:
+                raw = json.loads(ckpt_path.read_text(encoding="utf-8"))
+                return dict(raw) if isinstance(raw, Mapping) else {}
+            except (OSError, ValueError):
+                return {}
+
+        def _record_timeout_fallback(stage_label: str) -> None:
+            msg = "Debate finalizado por límite de tiempo con 100% de verificaciones aprobadas"
+            self.orchestrator.record_state_call(
+                project_id,
+                ProjectState.BUILDING,
+                model=self._active_code_agent_model(),
+                agent=stage_label,
+                duration_seconds=round(max(0.0, time.monotonic() - audit_t0), 3),
+                summary_short=msg,
+                outcome="timeout_fallback_delivered",
+                extra_secrets=self.secrets_to_redact,
+            )
 
         def _record_critic_call(rep: QualityAuditReport, call_dur: float) -> None:
             if rep.source != "llm":
@@ -1493,7 +1558,14 @@ class BuildWorker:
             _record_critic_call(rep, round(max(0.0, time.monotonic() - call_t0), 3))
             return rep
 
-        best_report = initial_report if initial_report is not None else _invoke_initial_critic()
+        try:
+            best_report = initial_report if initial_report is not None else _invoke_initial_critic()
+        except CommandTimeoutError:
+            if all_initial_checks_passed:
+                _record_timeout_fallback("quality_auditor")
+                total_dur = round(max(0.0, time.monotonic() - audit_t0), 2)
+                return None, tests_passed_count, tests_total_count, False, total_dur
+            raise
         best_test_results = dict(job.test_results)
         best_tests_passed = tests_passed_count
         best_tests_total = tests_total_count
@@ -1520,25 +1592,56 @@ class BuildWorker:
             if cur_calls >= building_limit:
                 break
 
-            round_objections = auditor.critic.build_objections(
-                ws_dir,
-                best_report,
-                challenge_for_polish=force_polish,
-                extra_secrets=self.secrets_to_redact,
-            )
-            if force_polish and best_report.passed and not round_objections:
-                break
+            ckpt_data = _load_debate_ckpt()
+            ckpt_round = int(ckpt_data.get("round") or 0)
+            if ckpt_round > ref_round:
+                continue
 
-            builder_response, surgical_instructions = auditor.respond_to_objections(
-                project_id,
-                ws_dir,
-                best_report,
-                round_objections,
-                refinement_round=ref_round,
-                max_rounds=max_ref_rounds,
-                challenge_for_polish=force_polish,
-                extra_secrets=self.secrets_to_redact,
-            )
+            if ckpt_round == ref_round and ckpt_data.get("critic_done"):
+                round_objections = [
+                    DebateObjection.model_validate(item)
+                    for item in (ckpt_data.get("critic_feedback") or [])
+                    if isinstance(item, Mapping)
+                ]
+                builder_response = str(ckpt_data.get("builder_response") or "")
+                surgical_instructions = str(ckpt_data.get("surgical_instructions") or "")
+                if force_polish and best_report.passed and not round_objections:
+                    break
+            else:
+                try:
+                    round_objections = auditor.critic.build_objections(
+                        ws_dir,
+                        best_report,
+                        challenge_for_polish=force_polish,
+                        extra_secrets=self.secrets_to_redact,
+                    )
+                    if force_polish and best_report.passed and not round_objections:
+                        break
+                    builder_response, surgical_instructions = auditor.respond_to_objections(
+                        project_id,
+                        ws_dir,
+                        best_report,
+                        round_objections,
+                        refinement_round=ref_round,
+                        max_rounds=max_ref_rounds,
+                        challenge_for_polish=force_polish,
+                        extra_secrets=self.secrets_to_redact,
+                    )
+                except CommandTimeoutError:
+                    if best_tests_total > 0 and best_tests_passed >= best_tests_total:
+                        _record_timeout_fallback("quality_critic_timeout")
+                        break
+                    raise
+                _write_debate_ckpt(
+                    {
+                        "round": ref_round,
+                        "critic_done": True,
+                        "critic_feedback": [obj.model_dump(mode="json") for obj in round_objections],
+                        "builder_response": builder_response,
+                        "surgical_instructions": surgical_instructions,
+                        "constructor_done": False,
+                    }
+                )
             dims = getattr(best_report, "dimensions", None)
             arch_dim = (
                 dims.get("architecture_quality")
@@ -1581,36 +1684,79 @@ class BuildWorker:
                 max_rounds=max_code_rounds,
             )
             ref_t0 = time.monotonic()
-            try:
-                impl_result = self.code_agent.implement_or_fix(
-                    ws_dir,
-                    effective_plan,
-                    failure_output=surgical_instructions,
-                    attempt=job.invocations_used + 1,
+            if ckpt_round == ref_round and ckpt_data.get("constructor_done"):
+                impl_result = CodeAgentResult(
+                    files_written=[],
+                    summary="Reanudado desde checkpoint de debate (Constructor ya completado)",
+                    model=self._active_code_agent_model(),
                 )
-            except (QuotaExhaustedError, CodeAgentError, CommandTimeoutError):
-                self._restore_quality_checkpoint(
-                    ws_dir,
-                    commit_sha=best_sha,
-                    snapshot=best_snapshot,
-                    lock_snapshot=job.lock_snapshot,
-                )
-                job.test_results = dict(best_test_results)
-                restored_best = True
-                debate_records.append(
-                    DebateRoundRecord(
-                        round_number=ref_round,
-                        score_before=score_before_round,
-                        score_after=score_before_round,
-                        objections=round_objections,
-                        builder_response=builder_response,
-                        builder_instructions=surgical_instructions,
-                        resolved_count=0,
-                        kept=False,
-                        discard_reason="code_agent_error",
+            else:
+                try:
+                    impl_result = self.code_agent.implement_or_fix(
+                        ws_dir,
+                        effective_plan,
+                        failure_output=surgical_instructions,
+                        attempt=job.invocations_used + 1,
                     )
+                except CommandTimeoutError:
+                    self._restore_quality_checkpoint(
+                        ws_dir,
+                        commit_sha=best_sha,
+                        snapshot=best_snapshot,
+                        lock_snapshot=job.lock_snapshot,
+                    )
+                    job.test_results = dict(best_test_results)
+                    restored_best = True
+                    if best_tests_total > 0 and best_tests_passed >= best_tests_total:
+                        _record_timeout_fallback("implement_or_fix")
+                        break
+                    debate_records.append(
+                        DebateRoundRecord(
+                            round_number=ref_round,
+                            score_before=score_before_round,
+                            score_after=score_before_round,
+                            objections=round_objections,
+                            builder_response=builder_response,
+                            builder_instructions=surgical_instructions,
+                            resolved_count=0,
+                            kept=False,
+                            discard_reason="code_agent_error",
+                        )
+                    )
+                    break
+                except (QuotaExhaustedError, CodeAgentError):
+                    self._restore_quality_checkpoint(
+                        ws_dir,
+                        commit_sha=best_sha,
+                        snapshot=best_snapshot,
+                        lock_snapshot=job.lock_snapshot,
+                    )
+                    job.test_results = dict(best_test_results)
+                    restored_best = True
+                    debate_records.append(
+                        DebateRoundRecord(
+                            round_number=ref_round,
+                            score_before=score_before_round,
+                            score_after=score_before_round,
+                            objections=round_objections,
+                            builder_response=builder_response,
+                            builder_instructions=surgical_instructions,
+                            resolved_count=0,
+                            kept=False,
+                            discard_reason="code_agent_error",
+                        )
+                    )
+                    break
+                _write_debate_ckpt(
+                    {
+                        "round": ref_round,
+                        "critic_done": True,
+                        "critic_feedback": [obj.model_dump(mode="json") for obj in round_objections],
+                        "builder_response": builder_response,
+                        "surgical_instructions": surgical_instructions,
+                        "constructor_done": True,
+                    }
                 )
-                break
 
             ref_dur = round(max(0.0, time.monotonic() - ref_t0), 3)
             tampered = not verify_and_restore_test_lock(ws_dir, job.lock_snapshot)
@@ -1754,21 +1900,27 @@ class BuildWorker:
                 max_rounds=max_code_rounds,
             )
             diff_t0 = time.monotonic()
-            new_report, resolved_count, diff_summary = auditor.review_refinement_diff(
-                project_id,
-                ws_dir,
-                previous_report=best_report,
-                prior_objections=round_objections,
-                diff_text=diff_text,
-                spec=spec,
-                plan=job.plan,
-                test_results=job.test_results,
-                round_number=ref_round + 1,
-                project_name=cur_status.name or project_id,
-                challenge_for_polish=force_polish,
-                browser_smoke_findings=round_browser_findings,
-                extra_secrets=self.secrets_to_redact,
-            )
+            try:
+                new_report, resolved_count, diff_summary = auditor.review_refinement_diff(
+                    project_id,
+                    ws_dir,
+                    previous_report=best_report,
+                    prior_objections=round_objections,
+                    diff_text=diff_text,
+                    spec=spec,
+                    plan=job.plan,
+                    test_results=job.test_results,
+                    round_number=ref_round + 1,
+                    project_name=cur_status.name or project_id,
+                    challenge_for_polish=force_polish,
+                    browser_smoke_findings=round_browser_findings,
+                    extra_secrets=self.secrets_to_redact,
+                )
+            except CommandTimeoutError:
+                if cur_total > 0 and cur_passed >= cur_total:
+                    _record_timeout_fallback("review_refinement_diff")
+                    break
+                raise
             _record_critic_call(new_report, round(max(0.0, time.monotonic() - diff_t0), 3))
 
             improved_or_same = new_report.global_score >= best_report.global_score and (
@@ -1845,6 +1997,10 @@ class BuildWorker:
             restored_best_checkpoint=restored_best,
             extra_secrets=self.secrets_to_redact,
         )
+        try:
+            ckpt_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         total_dur = round(max(0.0, time.monotonic() - audit_t0), 2)
         return best_report, best_tests_passed, best_tests_total, restored_best, total_dur
 

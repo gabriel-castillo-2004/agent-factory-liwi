@@ -5100,3 +5100,297 @@ def test_builder_commit_git_checkpoint_hardens_gitignore_cached_purge_timeout_gp
 
 
 
+
+
+def test_debate_checkpoint_resumes_from_pending_turn_and_truncates_diff(tmp_path: Path) -> None:
+    import json
+    from typing import Any
+
+    from agent_factory.adapters.sqlite_store import SqliteEventStore
+    from agent_factory.agents.quality_auditor import (
+        QUALITY_DIMENSION_ORDER,
+        DebateObjection,
+        QualityAuditReport,
+        SubAuditResult,
+        truncate_diff_for_debate,
+    )
+    from agent_factory.domain.events import create_event
+    from agent_factory.domain.models import FileSpec, Plan
+    from agent_factory.ports.code_agent import CodeAgentResult
+    from agent_factory.workspace import compute_test_lock
+
+    big_diff = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,400 @@\n" + (
+        "+x = 1234567890\n" * 1200
+    )
+    truncated = truncate_diff_for_debate(big_diff, max_bytes=12288)
+    assert len(truncated.encode("utf-8")) <= 12288 + 64
+    assert "diff truncado" in truncated
+
+    store = SqliteEventStore(db_path=tmp_path / "ckpt.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "ws")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "proj-debate-ckpt"
+    orch.create_project(pid, "Ckpt App", "App")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "tests" / "test_ok.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    (ws_dir / "app.py").write_text("print('v1')\n", encoding="utf-8")
+
+    plan = Plan(
+        project_id=pid,
+        summary="Ckpt App",
+        rationale="Simple",
+        template_id="custom-webapp",
+        files=[FileSpec(path="app.py", purpose="Main", contract="run()")],
+    )
+    now = datetime(2026, 11, 29, 15, 0, tzinfo=UTC)
+    store.append(
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "INTERVIEW", "to": "DEBATE"}, at=now)
+    )
+    store.append(
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "DEBATE", "to": "MEDIATION"}, at=now)
+    )
+    p_hash = plan.compute_hash()
+    store.append(
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": "WAITING_APPROVAL", "plan_hash": p_hash, "plan": plan.model_dump(mode="json")},
+            at=now,
+        )
+    )
+    store.append(
+        create_event(
+            pid,
+            EventType.APPROVAL_RECORDED,
+            {"decision": "approved", "plan_hash": p_hash},
+            at=now,
+        )
+    )
+
+    ckpt_file = ws_dir / ".agent-factory" / "debate_checkpoint.json"
+    ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+    obj = DebateObjection(
+        dimension="robustness",
+        file_path="app.py",
+        severity="high",
+        issue="Missing guard",
+        concrete_fix="Add guard",
+    )
+    ckpt_file.write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "critic_done": True,
+                "critic_feedback": [obj.model_dump(mode="json")],
+                "builder_response": "Will add guard",
+                "surgical_instructions": "SURGICAL_CKPT_FIX",
+                "constructor_done": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_prompts: list[str] = []
+
+    def _impl_step(ws: Path, _p: Any, failure_output: str | None, _a: int) -> CodeAgentResult:
+        seen_prompts.append(str(failure_output or ""))
+        (ws / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        return CodeAgentResult(files_written=["app.py"], summary="Applied surgical fix")
+
+    code_agent = FakeCodeAgent(test_gen_steps=[], impl_steps=[_impl_step])
+    runner = FakeRunner(
+        results=[CommandResult(exit_code=0, stdout="1 passed", test_results={"AT-01": True})]
+    )
+    worker = BuildWorker(
+        orchestrator=orch,
+        workspace_manager=ws_mgr,
+        code_agent=code_agent,
+        runner=runner,
+        vcs=FakeVCS(),
+    )
+
+    def _dims(score: float) -> dict[str, SubAuditResult]:
+        return {
+            dim: SubAuditResult(
+                dimension=dim,
+                label=dim,
+                score=score,
+                weight=1.0 / len(QUALITY_DIMENSION_ORDER),
+                findings=["Missing guard"] if score < 85 else [],
+            )
+            for dim in QUALITY_DIMENSION_ORDER
+        }
+
+    initial_report = QualityAuditReport(
+        has_ui=True,
+        global_score=72.0,
+        passed=False,
+        summary="Needs polish",
+        dimensions=_dims(72.0),
+    )
+    improved_report = QualityAuditReport(
+        has_ui=True,
+        global_score=95.0,
+        passed=True,
+        summary="Passed",
+        dimensions=_dims(95.0),
+    )
+
+    class _NoCriticAuditor:
+        class critic:
+            @staticmethod
+            def build_objections(*_args: Any, **_kwargs: Any) -> list[Any]:
+                raise AssertionError("Critic build_objections must NOT run when checkpoint has critic_done=True")
+
+        @staticmethod
+        def respond_to_objections(*_args: Any, **_kwargs: Any) -> tuple[str, str]:
+            raise AssertionError("respond_to_objections must NOT run when checkpoint has critic_done=True")
+
+        @staticmethod
+        def review_refinement_diff(*_args: Any, **_kwargs: Any) -> tuple[QualityAuditReport, int, str]:
+            return improved_report, 1, "Fixed"
+
+    job = BuildJob(project_id=pid, plan=plan, lock_snapshot=compute_test_lock(ws_dir))
+    rep, passed_c, total_c, _restored, _dur = worker._run_quality_audit_and_refinement(
+        pid,
+        job,
+        ws_dir,
+        build_round=1,
+        max_code_rounds=5,
+        effective_plan=plan,
+        tests_passed_count=1,
+        tests_total_count=1,
+        initial_report=initial_report,
+        auditor_override=_NoCriticAuditor(),  # type: ignore[arg-type]
+        max_ref_rounds_override=1,
+    )
+    assert rep is not None and rep.passed is True
+    assert passed_c == 1 and total_c == 1
+    assert any("SURGICAL_CKPT_FIX" in p for p in seen_prompts)
+    assert not ckpt_file.exists()
+    store.close()
+
+
+def test_debate_timeout_fallback_delivers_when_all_checks_pass(tmp_path: Path) -> None:
+    from typing import Any
+
+    from agent_factory.adapters.sqlite_store import SqliteEventStore
+    from agent_factory.agents.quality_auditor import (
+        QUALITY_DIMENSION_ORDER,
+        QualityAuditReport,
+        SubAuditResult,
+    )
+    from agent_factory.domain.events import create_event
+    from agent_factory.domain.models import FileSpec, Plan
+    from agent_factory.ports.code_agent import CodeAgentResult
+
+    store = SqliteEventStore(db_path=tmp_path / "timeout_fallback.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "ws")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "proj-timeout-fb"
+    orch.create_project(pid, "Timeout FB", "App")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "tests" / "test_ok.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+
+    plan = Plan(
+        project_id=pid,
+        summary="Timeout FB",
+        rationale="Simple",
+        template_id="custom-webapp",
+        files=[FileSpec(path="index.html", purpose="UI", contract="<h1>Ok</h1>")],
+    )
+    now = datetime(2026, 11, 29, 15, 0, tzinfo=UTC)
+    store.append(
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "INTERVIEW", "to": "DEBATE"}, at=now)
+    )
+    store.append(
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "DEBATE", "to": "MEDIATION"}, at=now)
+    )
+    p_hash = plan.compute_hash()
+    store.append(
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": "WAITING_APPROVAL", "plan_hash": p_hash, "plan": plan.model_dump(mode="json")},
+            at=now,
+        )
+    )
+    store.append(
+        create_event(
+            pid,
+            EventType.APPROVAL_RECORDED,
+            {"decision": "approved", "plan_hash": p_hash},
+            at=now,
+        )
+    )
+
+    def _timeout_on_debate(*_args: Any, **_kwargs: Any) -> CodeAgentResult:
+        raise CommandTimeoutError(["agy"], 60.0)
+
+    code_agent = FakeCodeAgent(
+        test_gen_steps=[],
+        impl_steps=[
+            {"index.html": "<!doctype html><html><body><h1>Verified</h1></body></html>\n"},
+            _timeout_on_debate,
+        ],
+    )
+    runner = FakeRunner(
+        results=[CommandResult(exit_code=0, stdout="1 passed", test_results={"AT-01": True})]
+    )
+    worker = BuildWorker(
+        orchestrator=orch,
+        workspace_manager=ws_mgr,
+        code_agent=code_agent,
+        runner=runner,
+        vcs=FakeVCS(ci_results=[CIRunResult(passed=True, summary="CI ok")]),
+        max_quality_refinement_rounds=1,
+    )
+    worker._resolve_quality_auditor = lambda: type(  # type: ignore[method-assign]
+        "_TimeoutTestAuditor",
+        (),
+        {
+            "audit_workspace": staticmethod(
+                lambda *_a, **_kw: QualityAuditReport(
+        has_ui=True,
+                    global_score=75.0,
+                    passed=False,
+                    summary="Needs polish",
+                    dimensions={
+                        dim: SubAuditResult(
+                            dimension=dim,
+                            label=dim,
+                            score=75.0,
+                            weight=1.0 / len(QUALITY_DIMENSION_ORDER),
+                            findings=["Polish"],
+                        )
+                        for dim in QUALITY_DIMENSION_ORDER
+                    },
+                )
+            ),
+            "critic": type(
+                "_C",
+                (),
+                {
+                    "build_objections": staticmethod(
+                        lambda *_a, **_kw: []
+                    )
+                },
+            )(),
+            "respond_to_objections": staticmethod(lambda *_a, **_kw: ("ok", "polish")),
+        },
+    )()
+
+    report = worker.run_job(pid)
+    assert report.failure_cause is None
+    assert orch.get_status(pid).state == ProjectState.DELIVERED
+    assert "Verified" in (ws_dir / "index.html").read_text(encoding="utf-8")
+    events = store.get_events(pid)
+    assert any(
+        ev.type == EventType.AGENT_INVOKED
+        and "Debate finalizado por límite de tiempo con 100% de verificaciones aprobadas"
+        in str((ev.payload or {}).get("summary_short") or "")
+        for ev in events
+    )
+    store.close()

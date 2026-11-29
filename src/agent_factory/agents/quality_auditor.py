@@ -24,6 +24,41 @@ from agent_factory.workspace import (
 
 logger = logging.getLogger(__name__)
 
+
+def truncate_diff_for_debate(diff_text: str, *, max_bytes: int = 12288) -> str:
+    """Keep only relevant hunk lines per modified file, bounded to max_bytes (~12 KB)."""
+    raw = str(diff_text or "").strip()
+    if not raw:
+        return "(Sin diff registrado)"
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return raw
+    sections = raw.split("diff --git ")
+    kept_parts: list[str] = []
+    used_bytes = 0
+    for idx, sec in enumerate(sections):
+        chunk = ("diff --git " + sec) if idx > 0 else sec
+        if not chunk.strip():
+            continue
+        lines = chunk.splitlines()
+        compact_lines = [
+            ln
+            for ln in lines
+            if ln.startswith(("diff --git ", "--- ", "+++ ", "@@ ", "+", "-"))
+        ]
+        compact = "\n".join(compact_lines)
+        encoded_len = len(compact.encode("utf-8"))
+        if used_bytes + encoded_len > max_bytes:
+            remaining = max(0, max_bytes - used_bytes - 48)
+            if remaining > 120:
+                clipped = compact.encode("utf-8")[:remaining].decode("utf-8", errors="ignore")
+                kept_parts.append(clipped + "\n... [diff truncado a ~12 KB]")
+            elif kept_parts:
+                kept_parts.append("... [diff truncado a ~12 KB]")
+            break
+        kept_parts.append(compact)
+        used_bytes += encoded_len + 1
+    return "\n".join(kept_parts) or raw.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
 QUALITY_DIMENSION_ORDER: tuple[str, ...] = (
     "ux_ui",
     "functional_completeness",
@@ -1666,11 +1701,11 @@ class AdversarialCritic:
         browser_smoke_findings: Sequence[str] = (),
         extra_secrets: Sequence[str],
     ) -> list[dict[str, str]]:
-        code_ctx = collect_workspace_code_context(
-            workspace_dir,
-            max_chars=18000,
-            extra_secrets=extra_secrets,
-        )
+        _ = (workspace_dir, spec, plan)
+        results_map = dict(test_results or {})
+        passed_cnt = sum(1 for v in results_map.values() if v)
+        total_cnt = len(results_map)
+        bounded_diff = truncate_diff_for_debate(diff_text, max_bytes=12288)
         obj_lines = [
             (
                 f"{idx + 1}. [{obj.dimension} | {obj.file_path or 'workspace'} | {obj.severity}] "
@@ -1678,11 +1713,6 @@ class AdversarialCritic:
             )
             for idx, obj in enumerate(prior_objections)
         ] or ["(Sin objeciones previas registradas)"]
-        spec_summary = (
-            spec.model_dump_json(indent=2)
-            if spec is not None
-            else (plan.summary if plan is not None else "N/D")
-        )
         weights_desc = ", ".join(
             f"{dim}: {weights[dim] * 100:.1f}%" for dim in QUALITY_DIMENSION_ORDER
         )
@@ -1699,14 +1729,12 @@ class AdversarialCritic:
             f"Proyecto: {project_id}\n"
             f"Puntaje previo: {previous_report.global_score:.1f}%\n"
             f"UI detectada: {'Sí' if has_ui else 'No (API/CLI puro)'} | Pesos: {weights_desc}\n"
-            f"Resultados de pruebas actuales: {dict(test_results or {})}\n\n"
+            f"Verificaciones: {passed_cnt}/{total_cnt} aprobadas {results_map}\n\n"
             f"Objeciones planteadas anteriormente ({len(prior_objections)}):\n"
             + "\n".join(obj_lines)
             + browser_block
-            + "\n\nGit diff resultante tras la respuesta del Constructor:\n"
-            + (diff_text.strip() or "(Sin diff registrado)")
-            + f"\n\nSpec (resumen):\n{spec_summary[:2500]}\n\n"
-            + f"Estado actual del workspace:\n{code_ctx or '(Sin archivos detectados)'}",
+            + "\n\nGit diff acotado (~12 KB max) tras la respuesta del Constructor:\n"
+            + bounded_diff,
             extra_secrets=extra_secrets,
         )
         return [
