@@ -1,5 +1,6 @@
 """Explicit state machine definitions and transition table (INV-04, Section 4)."""
 
+from collections import deque
 from enum import StrEnum
 
 
@@ -95,3 +96,47 @@ def validate_transition(
     if not can_transition(current, target):
         raise IllegalTransition(current, target)
     return target
+
+
+def reconcile_state(
+    current_state: ProjectState,
+    target_state: ProjectState,
+    *,
+    allow_retry: bool = False,
+) -> list[ProjectState]:
+    """Compute and validate a step-by-step legal transition path from current_state to target_state."""
+    if current_state == target_state:
+        return []
+
+    queue: deque[tuple[ProjectState, list[ProjectState]]] = deque([(current_state, [])])
+    visited: set[ProjectState] = {current_state}
+
+    while queue:
+        node, path = queue.popleft()
+        neighbors: list[ProjectState] = sorted(
+            ALLOWED_TRANSITIONS.get(node, frozenset()),
+            key=lambda s: s.value,
+        )
+        if allow_retry and node == current_state and node in RETRYABLE_SOURCE_STATES:
+            for retry_target in sorted(RETRYABLE_TARGET_STATES, key=lambda s: s.value):
+                if retry_target not in neighbors:
+                    neighbors.append(retry_target)
+
+        for nxt in neighbors:
+            if nxt in visited:
+                continue
+            new_path = [*path, nxt]
+            if nxt == target_state:
+                cursor = current_state
+                for idx, step_state in enumerate(new_path):
+                    validate_transition(
+                        cursor,
+                        step_state,
+                        allow_retry=(allow_retry and idx == 0 and not can_transition(cursor, step_state)),
+                    )
+                    cursor = step_state
+                return new_path
+            visited.add(nxt)
+            queue.append((nxt, new_path))
+
+    raise IllegalTransition(current_state, target_state)

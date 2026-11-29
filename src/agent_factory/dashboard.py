@@ -33,7 +33,7 @@ from agent_factory.domain.states import (
     RETRYABLE_SOURCE_STATES,
     IllegalTransition,
     ProjectState,
-    validate_transition,
+    reconcile_state,
 )
 from agent_factory.orchestrator import (
     BACKGROUND_OP_ORPHAN_SECONDS,
@@ -793,6 +793,14 @@ class DashboardController:
             if not live_info.get("agents_count"):
                 live_info["agents_count"] = 2
         raw = status.model_dump(mode="json")
+        has_existing_build = self._has_existing_build(project_id, events)
+        visual_stage = _stage_number_for_state(status.state)
+        if status.state == ProjectState.WAITING_APPROVAL and has_existing_build:
+            visual_stage = (
+                5 if any(ev.type == EventType.PROJECT_DELIVERED for ev in events) else 4
+            )
+        raw["visual_stage"] = visual_stage
+        raw["has_existing_build"] = has_existing_build
         raw["name"] = _resolve_human_project_name(
             project_id,
             raw.get("name"),
@@ -880,7 +888,7 @@ class DashboardController:
                 summaries.append(
                     {
                         "project_id": pid,
-                        "name": pid,
+                        "name": _resolve_human_project_name(pid, None),
                         "objective": "",
                         "state": "ERROR",
                         "phase": "ERROR",
@@ -1418,10 +1426,14 @@ class DashboardController:
         }
 
     def get_project_files(self, project_id: str) -> dict[str, Any]:
-        """Return safe sorted relative file paths for Vista Desarrollador without .env."""
+        """Return safe sorted relative file paths for Vista Desarrollador without .env (read-only)."""
         self._require_project_events(project_id)
-        ws_mgr = self._sync_external_workspace(project_id)
-        files = self.orchestrator.list_project_files(project_id, workspace_manager=ws_mgr)
+        files: list[str] = []
+        try:
+            ws_mgr = self._resolve_workspace_manager()
+            files = self.orchestrator.list_project_files(project_id, workspace_manager=ws_mgr)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_files fallback for %s: %s", project_id, exc)
         return {
             "ok": True,
             "project_id": project_id,
@@ -2233,7 +2245,12 @@ class DashboardController:
                     raise ProjectConflictError(
                         f"Project '{project_id}' already has an active background operation"
                     )
-                validate_transition(status.state, ProjectState.BUILDING, allow_retry=True)
+                _reconcile_path = reconcile_state(
+                    status.state,
+                    ProjectState.BUILDING,
+                    allow_retry=True,
+                )
+                target_resume_state = _reconcile_path[-1] if _reconcile_path else status.state
                 self.orchestrator.circuit_breaker.reset(project_id, ProjectState.BUILDING)
                 self.orchestrator.circuit_breaker.reset(project_id, ProjectState.VERIFYING)
                 self.orchestrator.store.append(
@@ -2242,7 +2259,7 @@ class DashboardController:
                         event_type=EventType.PROJECT_RETRIED,
                         payload={
                             "from": status.state.value,
-                            "to": ProjectState.BUILDING.value,
+                            "to": target_resume_state.value,
                             "failed_from": status.state.value,
                             "workspace_cleaned": False,
                         },
@@ -2309,6 +2326,52 @@ class DashboardController:
                 raise ProjectConflictError(
                     f"Project '{project_id}' already has an active background operation"
                 )
+            cur_retry_status = self.orchestrator.get_status(project_id)
+            if (
+                not clean_workspace
+                and cur_retry_status.state in RETRYABLE_SOURCE_STATES
+                and self._has_existing_build(project_id, events)
+                and any(
+                    ev.type in (EventType.PROJECT_DELIVERED, EventType.APPROVAL_RECORDED)
+                    for ev in events
+                )
+            ):
+                _path = reconcile_state(
+                    cur_retry_status.state,
+                    ProjectState.BUILDING,
+                    allow_retry=True,
+                )
+                _target = _path[-1] if _path else cur_retry_status.state
+                self.orchestrator.circuit_breaker.reset(project_id, ProjectState.BUILDING)
+                self.orchestrator.circuit_breaker.reset(project_id, ProjectState.VERIFYING)
+                self.orchestrator.store.append(
+                    create_event(
+                        project_id=project_id,
+                        event_type=EventType.PROJECT_RETRIED,
+                        payload={
+                            "from": cur_retry_status.state.value,
+                            "to": _target.value,
+                            "failed_from": cur_retry_status.state.value,
+                            "workspace_cleaned": False,
+                        },
+                        at=self.orchestrator._now(),
+                    )
+                )
+                self._invalidate_projects_cache(project_id)
+                updated = self.orchestrator.get_status(project_id)
+                if self.build_worker is not None and self.build_worker.queue is not None:
+                    self.build_worker.queue.remove(project_id)
+                return {
+                    "ok": True,
+                    "project_id": project_id,
+                    "status": self._serialize_summary(
+                        project_id,
+                        updated,
+                        self.orchestrator.store.get_events(project_id),
+                        has_plan=(self.orchestrator.get_plan(project_id) is not None),
+                    ),
+                    "background_started": False,
+                }
             try:
                 updated = self.orchestrator.retry_project(
                     project_id,
@@ -18430,6 +18493,19 @@ def start_dashboard_server(
                     for _pid in controller.orchestrator.store.list_project_ids():
                         try:
                             prune_orphan_worktrees(_ws_mgr.get_workspace_dir(_pid))
+                            _evs = controller.orchestrator.store.get_events(_pid)
+                            _st = controller.orchestrator.get_status(
+                                _pid, notify_publisher=False, notify_notifier=False
+                            )
+                            if (
+                                _st.state in RETRYABLE_SOURCE_STATES
+                                and controller._has_existing_build(_pid, _evs)
+                                and any(ev.type == EventType.PROJECT_DELIVERED for ev in _evs)
+                            ):
+                                _path = reconcile_state(
+                                    _st.state, ProjectState.DELIVERED, allow_retry=True
+                                )
+                                logger.debug("startup reconcile path for %s: %s", _pid, _path)
                         except Exception as exc:  # noqa: BLE001
                             logger.debug("startup prune_orphan_worktrees skipped: %s", exc)
                 try:

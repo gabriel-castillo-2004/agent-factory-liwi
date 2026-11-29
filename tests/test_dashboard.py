@@ -9773,5 +9773,75 @@ def test_list_active_factory_processes_excludes_ide_and_server() -> None:
     )
 
 
+def test_reconcile_state_waiting_approval_to_delivered_traverses_building() -> None:
+    from agent_factory.domain.states import reconcile_state
+
+    path = reconcile_state(ProjectState.WAITING_APPROVAL, ProjectState.DELIVERED)
+    assert path == [ProjectState.BUILDING, ProjectState.VERIFYING, ProjectState.DELIVERED]
+    assert reconcile_state(ProjectState.DELIVERED, ProjectState.DELIVERED) == []
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_get_project_files_in_waiting_approval_with_build_is_readonly_200(
+    tmp_path: Path,
+) -> None:
+    store = SqliteEventStore(db_path=tmp_path / "readonly_files.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "workspaces")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "descargador-musica-youtube"
+    orch.create_project(pid, "Descargador de Música YouTube", "Descarga audio")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "app").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "app" / "main.py").write_text("print('ready')\n", encoding="utf-8")
+
+    now = datetime(2026, 11, 29, 13, 0, tzinfo=UTC)
+    for frm, to in (
+        (ProjectState.INTERVIEW, ProjectState.DEBATE),
+        (ProjectState.DEBATE, ProjectState.MEDIATION),
+    ):
+        store.append(
+            create_event(
+                pid,
+                EventType.STATE_TRANSITIONED,
+                {"from": frm.value, "to": to.value},
+                at=now,
+            )
+        )
+    store.append(
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": ProjectState.WAITING_APPROVAL.value, "plan_hash": "hash123"},
+            at=now,
+        )
+    )
+    events_before = len(store.get_events(pid))
+
+    server, thread, base_url = start_dashboard_server(
+        orchestrator=orch,
+        workspace_manager=ws_mgr,
+        port=0,
+    )
+    try:
+        f_code, f_res = _http_json(f"{base_url}/api/projects/{pid}/files")
+        assert f_code == 200
+        assert "app/main.py" in f_res["files"]
+
+        d_code, d_res = _http_json(f"{base_url}/api/projects/{pid}")
+        assert d_code == 200
+        assert d_res["status"]["state"] == "WAITING_APPROVAL"
+        assert d_res["status"]["visual_stage"] == 4
+        assert d_res["status"]["name"] == "Descargador de Música YouTube"
+        assert len(store.get_events(pid)) == events_before
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.controller.wait_for_idle(timeout=5.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
+        store.close()
+
+
 
 
