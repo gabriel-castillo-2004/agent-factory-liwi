@@ -2520,10 +2520,31 @@ class DashboardController:
         return None
 
     def _build_staging_queue_payload(self) -> dict[str, Any]:
-        """Return normalized live StagingManager queue state for modal synchronization."""
+        """Return normalized live StagingManager queue state without blocking on git subprocesses."""
+        st: dict[str, Any] = {}
         try:
-            mgr = self._get_staging_manager()
-            st = mgr.get_status() if hasattr(mgr, "get_status") else mgr.get_staging_status()
+            mgr = self._staging_manager if self._staging_manager is not None else self._get_staging_manager()
+            if hasattr(mgr, "_lock") and hasattr(mgr, "_queue") and hasattr(mgr, "_is_building"):
+                with mgr._lock:
+                    q_ids = [
+                        int(t["metadata"]["idea_id"])
+                        for t in getattr(mgr, "_queue", ())
+                        if isinstance(t, dict)
+                        and isinstance(t.get("metadata"), dict)
+                        and isinstance(t["metadata"].get("idea_id"), int)
+                        and not isinstance(t["metadata"].get("idea_id"), bool)
+                    ]
+                    st = {
+                        "is_building": bool(getattr(mgr, "_is_building", False)),
+                        "queue_size": len(getattr(mgr, "_queue", ())),
+                        "current_task": getattr(mgr, "_current_task", None),
+                        "current_idea_id": getattr(mgr, "_current_idea_id", None),
+                        "queued_idea_ids": q_ids,
+                    }
+            else:
+                raw_st = mgr.get_status() if hasattr(mgr, "get_status") else mgr.get_staging_status()
+                if isinstance(raw_st, Mapping):
+                    st = dict(raw_st)
         except Exception:  # noqa: BLE001
             st = {}
         if not isinstance(st, Mapping):
@@ -3199,7 +3220,7 @@ class DashboardController:
         error_text: str,
         context: Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
-        """Record a browser JS or HTTP >= 500 error as an actionable triage ticket."""
+        """Record a browser JS, timeout, or HTTP >= 500 error as an actionable triage ticket."""
         if self._is_transient_gateway_fetch_error(source, error_text, context):
             return {
                 "ok": True,
@@ -3207,21 +3228,108 @@ class DashboardController:
                 "reason": "transient_gateway_status",
                 "ticket": None,
             }
+        enriched_ctx: dict[str, Any] = (
+            dict(context) if isinstance(context, Mapping) else ({"detail": str(context)} if context else {})
+        )
+        try:
+            sq = self._build_staging_queue_payload()
+            if sq.get("active"):
+                enriched_ctx["staging_active"] = sq.get("current_title") or sq.get("step")
+            if "PYTEST_CURRENT_TEST" not in os.environ:
+                procs = list_active_factory_processes(local_runner=self.local_runner)
+                if procs:
+                    enriched_ctx["active_processes"] = [
+                        f"{p['pid']}:{p['name']}({p['role']})" for p in procs[:8]
+                    ]
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Client error context enrichment skipped: %s", exc)
         ticket = error_triage.build_actionable_fix_ticket(
             source,
             error_text,
-            context=context,
+            context=enriched_ctx or context,
             db_path=self._resolve_idea_db_path(),
         )
         return _scrub_value({"ok": True, "ticket": ticket}, self.secrets_to_redact)
 
-    def list_triage_tickets(self) -> dict[str, Any]:
-        """List pending actionable triage tickets."""
+    def list_triage_tickets(self, *, status: str | None = "pendiente") -> dict[str, Any]:
+        """List actionable triage tickets (pending by default, or 'all')."""
         tickets = error_triage.list_triage_tickets(
-            status="pendiente",
+            status=status,
             db_path=self._resolve_idea_db_path(),
         )
         return _scrub_value({"ok": True, "tickets": tickets}, self.secrets_to_redact)
+
+    def list_system_processes(self) -> dict[str, Any]:
+        """Return active factory/project child processes (excluding supervisor and dashboard server)."""
+        procs = list_active_factory_processes(local_runner=self.local_runner)
+        return _scrub_value({"ok": True, "processes": procs}, self.secrets_to_redact)
+
+    def kill_system_process(self, pid: int) -> dict[str, Any]:
+        """Validate that pid is an allowed active child process, terminate its tree, and log telemetry."""
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            raise ValueError("PID inválido; debe ser un entero positivo.")
+        if pid in {os.getpid(), os.getppid()}:
+            raise PermissionError("No está permitido terminar el proceso del servidor ni su supervisor.")
+        procs = list_active_factory_processes(local_runner=self.local_runner)
+        target = next((p for p in procs if int(p["pid"]) == pid), None)
+        if target is None:
+            raise PermissionError(
+                f"El PID {pid} no pertenece a un subproceso hijo activo y terminable de la Fábrica."
+            )
+        if os.name == "nt":
+            import subprocess
+
+            res = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "taskkill failed").strip()
+                raise RuntimeError(f"No se pudo terminar el proceso {pid}: {detail}")
+        else:
+            import signal
+
+            os.kill(pid, signal.SIGTERM)
+        try:
+            from agent_factory.telemetry import record_safe_event
+
+            record_safe_event(
+                component="process_monitor",
+                stage="kill_process",
+                command=f"PID {pid} ({target.get('name', '')} - {target.get('role', '')})",
+                duration_ms=0.0,
+                exit_code=0,
+                db_path=self._resolve_idea_db_path(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("kill_process telemetry skipped: %s", exc)
+        return _scrub_value({"ok": True, "killed_pid": pid, "process": target}, self.secrets_to_redact)
+
+    def request_system_restart(self) -> dict[str, Any]:
+        """Schedule a clean supervised restart of the port 8000 server in ~1 second."""
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from agent_factory.supervisor import RESTART_FLAG_FILENAME
+
+                raw_root = getattr(self._self_improver, "repo_root", None)
+                repo_root = Path(raw_root).resolve() if raw_root is not None else Path.cwd()
+                flag_path = repo_root / "data" / RESTART_FLAG_FILENAME
+                flag_path.parent.mkdir(parents=True, exist_ok=True)
+                flag_path.write_text("restart\n", encoding="utf-8")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Restart flag write skipped: %s", exc)
+
+            def _delayed_restart() -> None:
+                import time
+
+                time.sleep(1.0)
+                self._trigger_supervised_restart()
+
+            threading.Thread(target=_delayed_restart, name="liwi-clean-restart", daemon=True).start()
+        return {"ok": True, "restarting": True}
 
     def repair_triage_ticket(self, ticket_id: int) -> dict[str, Any]:
         """Enqueue a pending triage ticket's repair_prompt into .liwi-staging."""
@@ -7795,6 +7903,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <button id="autonomous-toggle-btn" class="btn btn-sm autonomous-switch" type="button" aria-pressed="false" title="Activar o pausar modo Automejora 24/7">🤖 Automejora: OFF</button>
         <span id="quota-meter-pill" class="quota-meter-pill is-healthy" title="Cuota estimada disponible en esta ventana">🔋 ~100%</span>
       </div>
+      <span id="server-busy-pill" class="liwi-pilot-state-pill is-paused" style="display:none" title="El servidor está procesando una tarea pesada">⏳ Servidor ocupado</span>
+      <button id="system-health-btn" class="btn btn-sm" type="button" title="Ver procesos activos y errores recientes">🩺 Salud y Procesos</button>
       <button id="auto-ideas-btn" class="btn btn-sm" type="button" title="Abrir Radar de Auto-Mejoras de Liwi">💡 Auto-Mejoras<span id="auto-ideas-count" class="auto-ideas-badge" style="display:none">0</span></button>
       <button id="improve-factory-btn" class="btn btn-sm" type="button" title="Abrir chat padre de auto-mejora de Liwi">🏭 Mejorar Fábrica</button>
       <div class="settings-menu-wrap">
@@ -7947,6 +8057,40 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div id="project-list" class="muted" style="margin-top:14px;">Cargando proyectos...</div>
       </div>
     </section>
+
+    <div id="system-health-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="system-health-title" style="display:none">
+      <div class="modal-card" style="max-width:760px; width:95vw; max-height:85vh; display:flex; flex-direction:column; gap:12px;">
+        <div class="factory-chat-head">
+          <div class="factory-chat-head-left">
+            <h3 id="system-health-title" class="factory-chat-title">🩺 Salud y Procesos</h3>
+          </div>
+          <div class="factory-chat-head-right">
+            <button id="system-restart-btn" class="btn btn-sm btn-warn" type="button">🔄 Reiniciar servidor (:8000)</button>
+            <button id="close-system-health-btn" class="factory-close-btn" type="button">✕ Cerrar</button>
+          </div>
+        </div>
+        <div class="liwi-radar-filters" role="tablist">
+          <button id="health-tab-processes-btn" class="liwi-radar-filter-btn active" type="button" role="tab" aria-selected="true">⚙️ Procesos en ejecución</button>
+          <button id="health-tab-errors-btn" class="liwi-radar-filter-btn" type="button" role="tab" aria-selected="false">⚠️ Errores recientes y soluciones</button>
+        </div>
+        <div id="health-panel-processes" style="overflow-y:auto; flex:1 1 auto;">
+          <div id="health-processes-status" class="muted" style="font-size:0.8rem; margin-bottom:8px;">Cargando procesos...</div>
+          <table style="width:100%; border-collapse:collapse; font-size:0.82rem;">
+            <thead>
+              <tr style="text-align:left; border-bottom:1px solid var(--border); color:var(--muted);">
+                <th style="padding:6px;">PID</th>
+                <th style="padding:6px;">Tarea</th>
+                <th style="padding:6px;">Tiempo</th>
+                <th style="padding:6px;">RAM</th>
+                <th style="padding:6px;">Acción</th>
+              </tr>
+            </thead>
+            <tbody id="health-processes-tbody"></tbody>
+          </table>
+        </div>
+        <div id="health-panel-errors" style="display:none; overflow-y:auto; flex:1 1 auto; flex-direction:column; gap:8px;"></div>
+      </div>
+    </div>
 
     <div id="import-project-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="import-modal-title" style="display:none">
       <form id="import-project-form" class="modal-card">
@@ -9038,30 +9182,46 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return 8000;
     }
 
+    function setServerBusyIndicator(isBusy) {
+      const pill = document.getElementById('server-busy-pill');
+      if (pill) pill.style.display = isBusy ? 'inline-flex' : 'none';
+    }
+
     async function apiFetch(url, options = {}) {
       const opts = Object.assign({}, options);
+      const isPeriodic = Boolean(opts.periodic);
+      delete opts.periodic;
       const timeoutMs = resolveFetchTimeoutMs(url, opts.timeoutMs);
       delete opts.timeoutMs;
       const ctrl = new AbortController();
       const tid = setTimeout(() => ctrl.abort(), timeoutMs);
       opts.signal = ctrl.signal;
+      const t0 = performance.now();
       try {
         const res = await fetch(url, opts);
+        const elapsedMs = Math.round(performance.now() - t0);
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           if (res.status >= 500 && res.status !== 502 && res.status !== 503 && res.status !== 504 && typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
-            window.reportLiwiClientError('fetch_500', 'HTTP ' + res.status + ' en ' + String(url || '') + ': ' + String(data.error || 'Error interno'), { url: String(url || ''), status: res.status });
+            window.reportLiwiClientError('fetch_500', 'HTTP ' + res.status + ' en ' + String(url || '') + ': ' + String(data.error || 'Error interno'), { endpoint: String(url || ''), error_type: 'http_' + res.status, elapsed_ms: elapsedMs, status: res.status });
           }
           throw new Error(data.error || ('HTTP ' + res.status));
         }
+        if (isPeriodic) setServerBusyIndicator(false);
         return data;
       } catch (err) {
+        const elapsedMs = Math.round(performance.now() - t0);
         if (err && err.name === 'AbortError') {
           const secs = Math.round(timeoutMs / 1000);
+          if (isPeriodic) setServerBusyIndicator(true);
+          if (typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
+            window.reportLiwiClientError('fetch_timeout', 'Tiempo de espera agotado (' + secs + 's) en ' + String(url || ''), { endpoint: String(url || ''), error_type: 'timeout', elapsed_ms: elapsedMs, periodic: isPeriodic });
+          }
           const timeoutErr = new Error('Tiempo de espera agotado (' + secs + 's).');
           timeoutErr.isTimeout = true;
           throw timeoutErr;
         }
+        if (isPeriodic) setServerBusyIndicator(true);
         throw err;
       } finally {
         clearTimeout(tid);
@@ -15863,7 +16023,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       async function pollAutonomousStatus() {
         try {
-          const st = await apiFetch('/api/autonomous/status', { cache: 'no-store' });
+          const st = await apiFetch('/api/autonomous/status', { cache: 'no-store', periodic: true });
           renderQuotaAndAutonomousHeader(st);
         } catch (_) {}
       }
@@ -16329,10 +16489,272 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (rBtn) rBtn.addEventListener('click', () => { loadProjects(); });
       }
     }
+    (function initSystemHealthModal() {
+      const openBtn = document.getElementById('system-health-btn');
+      const modal = document.getElementById('system-health-modal');
+      const closeBtn = document.getElementById('close-system-health-btn');
+      const tabProcBtn = document.getElementById('health-tab-processes-btn');
+      const tabErrBtn = document.getElementById('health-tab-errors-btn');
+      const panelProc = document.getElementById('health-panel-processes');
+      const panelErr = document.getElementById('health-panel-errors');
+      const procStatus = document.getElementById('health-processes-status');
+      const procBody = document.getElementById('health-processes-tbody');
+      const restartBtn = document.getElementById('system-restart-btn');
+      if (!openBtn || !modal) return;
+
+      async function loadProcesses() {
+        if (!procBody) return;
+        try {
+          const data = await apiFetch('/api/system/processes', { cache: 'no-store' });
+          const procs = Array.isArray(data && data.processes) ? data.processes : [];
+          if (procStatus) procStatus.textContent = procs.length + ' proceso(s) activo(s)';
+          if (!procs.length) {
+            procBody.innerHTML = '<tr><td colspan="5" class="muted" style="padding:10px;">Sin subprocesos activos en este momento.</td></tr>';
+            return;
+          }
+          procBody.innerHTML = procs.map((p) => (
+            '<tr style="border-bottom:1px solid var(--border);">' +
+              '<td style="padding:6px;"><code>' + escapeHtml(String(p.pid)) + '</code></td>' +
+              '<td style="padding:6px;"><strong>' + escapeHtml(String(p.role || p.name)) + '</strong><div class="muted" style="font-size:0.74rem;">' + escapeHtml(String(p.name || '')) + '</div></td>' +
+              '<td style="padding:6px;">' + escapeHtml(String(p.elapsed_seconds || 0)) + 's</td>' +
+              '<td style="padding:6px;">' + escapeHtml(String(p.memory_mb || 0)) + ' MB</td>' +
+              '<td style="padding:6px;"><button type="button" class="btn btn-sm btn-warn" data-kill-pid="' + escapeHtml(String(p.pid)) + '">🛑 Forzar cierre</button></td>' +
+            '</tr>'
+          )).join('');
+          procBody.querySelectorAll('button[data-kill-pid]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const pid = btn.getAttribute('data-kill-pid') || '';
+              if (!pid || btn.disabled) return;
+              btn.disabled = true;
+              btn.textContent = 'Cerrando...';
+              try {
+                await apiFetch('/api/system/processes/' + encodeURIComponent(pid) + '/kill', { method: 'POST', body: '{}' });
+                await loadProcesses();
+              } catch (err) {
+                btn.disabled = false;
+                btn.textContent = '🛑 Forzar cierre';
+                if (procStatus) procStatus.textContent = 'Error: ' + (err && err.message ? err.message : '');
+              }
+            });
+          });
+        } catch (err) {
+          if (procStatus) procStatus.textContent = 'No se pudieron cargar los procesos.';
+        }
+      }
+
+      async function loadRecentErrors() {
+        if (!panelErr) return;
+        try {
+          const data = await apiFetch('/api/triage/tickets?status=all', { cache: 'no-store' });
+          const tickets = Array.isArray(data && data.tickets) ? data.tickets : [];
+          if (!tickets.length) {
+            panelErr.innerHTML = '<div class="liwi-radar-empty">Sin errores recientes registrados.</div>';
+            return;
+          }
+          panelErr.innerHTML = tickets.map((t) => (
+            '<div class="liwi-radar-card" style="cursor:default;">' +
+              '<div class="liwi-radar-card-head">' +
+                '<div class="liwi-radar-card-main">' +
+                  '<div class="liwi-radar-card-title">' + escapeHtml(String(t.simple_summary || t.source || 'Incidente')) + '</div>' +
+                  '<div class="liwi-radar-card-meta">' +
+                    '<span class="liwi-radar-impact">' + escapeHtml(String(t.status || 'pendiente')) + '</span>' +
+                    '<span class="liwi-radar-impact is-medium">Ocurrencias: ' + escapeHtml(String(t.occurrences || 1)) + '</span>' +
+                  '</div>' +
+                '</div>' +
+                (String(t.status || '') === 'pendiente'
+                  ? ('<button type="button" class="btn btn-primary btn-sm" data-health-repair="' + escapeHtml(String(t.id)) + '">🛠️ Que Liwi lo resuelva</button>')
+                  : '') +
+              '</div>' +
+            '</div>'
+          )).join('');
+          panelErr.querySelectorAll('button[data-health-repair]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const tid = btn.getAttribute('data-health-repair') || '';
+              if (!tid || btn.disabled) return;
+              btn.disabled = true;
+              btn.textContent = 'Enviando a Liwi...';
+              try {
+                await apiFetch('/api/triage/tickets/' + encodeURIComponent(tid) + '/repair', { method: 'POST', body: '{}' });
+                await loadRecentErrors();
+              } catch (_) {
+                btn.disabled = false;
+                btn.textContent = '🛠️ Que Liwi lo resuelva';
+              }
+            });
+          });
+        } catch (_) {
+          panelErr.innerHTML = '<div class="liwi-radar-empty">No se pudieron cargar los incidentes.</div>';
+        }
+      }
+
+      function switchTab(which) {
+        const isProc = which !== 'errors';
+        if (tabProcBtn) {
+          tabProcBtn.classList.toggle('active', isProc);
+          tabProcBtn.setAttribute('aria-selected', isProc ? 'true' : 'false');
+        }
+        if (tabErrBtn) {
+          tabErrBtn.classList.toggle('active', !isProc);
+          tabErrBtn.setAttribute('aria-selected', !isProc ? 'true' : 'false');
+        }
+        if (panelProc) panelProc.style.display = isProc ? 'block' : 'none';
+        if (panelErr) panelErr.style.display = !isProc ? 'flex' : 'none';
+        if (isProc) loadProcesses(); else loadRecentErrors();
+      }
+
+      openBtn.addEventListener('click', () => {
+        modal.style.display = 'flex';
+        switchTab('processes');
+      });
+      if (closeBtn) closeBtn.addEventListener('click', () => { modal.style.display = 'none'; });
+      if (tabProcBtn) tabProcBtn.addEventListener('click', () => switchTab('processes'));
+      if (tabErrBtn) tabErrBtn.addEventListener('click', () => switchTab('errors'));
+
+      if (restartBtn) {
+        restartBtn.addEventListener('click', async () => {
+          if (restartBtn.disabled) return;
+          if (!window.confirm('¿Reiniciar el servidor en el puerto 8000? Se reconectará automáticamente en ~4 segundos.')) return;
+          restartBtn.disabled = true;
+          restartBtn.textContent = '🔄 Reiniciando...';
+          try {
+            await apiFetch('/api/system/restart', { method: 'POST', body: '{}' });
+          } catch (_) {}
+          setTimeout(() => { window.location.reload(); }, 4000);
+        });
+      }
+    })();
   </script>
 </body>
 </html>
 """
+
+
+_FACTORY_PROC_TOKENS = (
+    "python",
+    "pytest",
+    "playwright",
+    "chromium",
+    "chrome",
+    "yt-dlp",
+    "ffmpeg",
+    "agy",
+    "node",
+    "uvicorn",
+    "waitress",
+)
+
+
+def _classify_process_role(name: str, cmdline: str, local_runner: Any | None = None) -> str:
+    low_cmd = (cmdline or "").lower()
+    low_name = (name or "").lower()
+    if ".liwi-staging" in low_cmd or "pytest" in low_cmd or "pytest" in low_name:
+        return "Staging / Pruebas"
+    if local_runner is not None:
+        try:
+            apps = local_runner.list_running() if hasattr(local_runner, "list_running") else ()
+            for app in apps:
+                port = app.get("port") if isinstance(app, Mapping) else getattr(app, "port", None)
+                if port and str(port) in low_cmd:
+                    return f"App en puerto {port}"
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("local_runner role lookup skipped: %s", exc)
+    if "playwright" in low_cmd or "chromium" in low_name or "chrome" in low_name:
+        return "Auditoría Visual / Playwright"
+    if "agy" in low_name or "agy.exe" in low_cmd:
+        return "Agente IA"
+    if "yt-dlp" in low_name or "ffmpeg" in low_name or "yt-dlp" in low_cmd or "ffmpeg" in low_cmd:
+        return "Multimedia / Descarga"
+    return "Subproceso de Proyecto"
+
+
+def list_active_factory_processes(*, local_runner: Any | None = None) -> list[dict[str, Any]]:
+    """List active factory/project child processes without ever returning supervisor or dashboard PIDs."""
+    import subprocess
+    import time
+
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    results: list[dict[str, Any]] = []
+    now_ts = time.time()
+
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time", "memory_info"]):
+            try:
+                pid = int(proc.info["pid"])
+                if pid <= 0 or pid in {self_pid, parent_pid}:
+                    continue
+                name = str(proc.info.get("name") or "")
+                cmd_parts = proc.info.get("cmdline") or []
+                cmdline = " ".join(str(x) for x in cmd_parts) if isinstance(cmd_parts, (list, tuple)) else str(cmd_parts)
+                low_all = f"{name} {cmdline}".lower()
+                if "agent_factory.supervisor" in low_all or "-m agent_factory" in low_all:
+                    continue
+                if not any(tok in low_all for tok in _FACTORY_PROC_TOKENS):
+                    continue
+                ctime = float(proc.info.get("create_time") or now_ts)
+                mem = proc.info.get("memory_info")
+                mem_mb = round((float(getattr(mem, "rss", 0)) / (1024 * 1024)), 1) if mem else 0.0
+                results.append(
+                    {
+                        "pid": pid,
+                        "name": name or "python",
+                        "role": _classify_process_role(name, cmdline, local_runner=local_runner),
+                        "elapsed_seconds": max(0, int(now_ts - ctime)),
+                        "memory_mb": mem_mb,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("psutil process row skipped: %s", exc)
+                continue
+        return results
+    except ImportError:
+        pass
+
+    if os.name == "nt":
+        ps_cmd = (
+            "Get-CimInstance Win32_Process | "
+            "Select-Object ProcessId,Name,CommandLine,WorkingSetSize,CreationDate | "
+            "ConvertTo-Json -Compress"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                raw = json.loads(res.stdout)
+                items = raw if isinstance(raw, list) else [raw]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    pid = int(item.get("ProcessId") or 0)
+                    if pid <= 0 or pid in {self_pid, parent_pid}:
+                        continue
+                    name = str(item.get("Name") or "")
+                    cmdline = str(item.get("CommandLine") or "")
+                    low_all = f"{name} {cmdline}".lower()
+                    if "agent_factory.supervisor" in low_all or "-m agent_factory" in low_all:
+                        continue
+                    if not any(tok in low_all for tok in _FACTORY_PROC_TOKENS):
+                        continue
+                    ws_bytes = float(item.get("WorkingSetSize") or 0)
+                    results.append(
+                        {
+                            "pid": pid,
+                            "name": name or "process",
+                            "role": _classify_process_role(name, cmdline, local_runner=local_runner),
+                            "elapsed_seconds": 0,
+                            "memory_mb": round(ws_bytes / (1024 * 1024), 1),
+                        }
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("local_runner role lookup skipped: %s", exc)
+    return results
 
 
 class DashboardHTTPServer(http.server.ThreadingHTTPServer):
@@ -16340,6 +16762,7 @@ class DashboardHTTPServer(http.server.ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
 
     def __init__(
         self,
@@ -16756,8 +17179,17 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_controller_json(ctrl.get_autonomous_status)
             return
 
+        if path == "/api/system/processes":
+            self._send_controller_json(ctrl.list_system_processes)
+            return
+
         if path == "/api/triage/tickets":
-            self._send_controller_json(ctrl.list_triage_tickets)
+            def _get_triage_tickets() -> dict[str, Any]:
+                qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=True)
+                raw_st = str(qs["status"][-1]).strip() if "status" in qs else "pendiente"
+                return ctrl.list_triage_tickets(status=raw_st or "pendiente")
+
+            self._send_controller_json(_get_triage_tickets)
             return
 
         if path == "/api/triage/solutions":
@@ -17048,19 +17480,61 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/telemetry/client-error":
             def _post_client_error() -> dict[str, Any]:
                 body = self._read_json_body()
-                raw_source = str(body.get("source") or "browser_js").strip()
+                endpoint = str(body.get("endpoint") or "").strip()
+                err_type = str(body.get("error_type") or "").strip()
+                elapsed_ms = body.get("elapsed_ms")
+                raw_source = str(body.get("source") or err_type or "browser_js").strip()
                 raw_err = body.get("error_text")
                 if raw_err is None:
                     raw_err = body.get("message")
+                if (not isinstance(raw_err, str) or not raw_err.strip()) and (endpoint or err_type):
+                    ms_part = f" ({int(elapsed_ms)}ms)" if isinstance(elapsed_ms, (int, float)) else ""
+                    raw_err = f"{err_type or 'error'} en {endpoint or 'API'}{ms_part}"
                 if not isinstance(raw_err, str) or not raw_err.strip():
                     raise ValueError("El campo 'error_text' es obligatorio.")
+                ctx = body.get("context")
+                if isinstance(ctx, dict):
+                    ctx = dict(ctx)
+                elif ctx is None:
+                    ctx = {}
+                if isinstance(ctx, dict):
+                    if endpoint:
+                        ctx.setdefault("endpoint", endpoint)
+                    if err_type:
+                        ctx.setdefault("error_type", err_type)
+                    if elapsed_ms is not None:
+                        ctx.setdefault("elapsed_ms", elapsed_ms)
                 return ctrl.report_client_error(
                     source=raw_source,
                     error_text=raw_err,
-                    context=body.get("context"),
+                    context=ctx,
                 )
 
             self._send_controller_json(_post_client_error)
+            return
+
+        if path == "/api/system/restart":
+            self._drain_body()
+            result = ctrl.request_system_restart()
+            self._send_json(202, result)
+            return
+
+        if path.startswith("/api/system/processes/") and path.endswith("/kill"):
+            def _post_kill_process() -> dict[str, Any]:
+                self._drain_body()
+                raw_pid = urllib.parse.unquote(path[len("/api/system/processes/") : -len("/kill")]).strip("/")
+                if not (raw_pid.isascii() and raw_pid.isdigit()):
+                    raise ValueError("PID inválido; debe ser un entero positivo.")
+                return ctrl.kill_system_process(int(raw_pid))
+
+            try:
+                self._send_json(200, _post_kill_process())
+            except PermissionError as exc:
+                self._send_json(403, {"error": str(exc)})
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(500, {"error": redact_secrets(str(exc), extra_secrets=ctrl.secrets_to_redact)})
             return
 
         if path.startswith("/api/triage/tickets/"):

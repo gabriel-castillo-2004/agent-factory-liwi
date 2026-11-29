@@ -23,6 +23,9 @@ class SqliteEventStore:
 
     def _init_db(self) -> None:
         with self._lock:
+            if self.db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             with self._conn:
                 self._conn.execute(

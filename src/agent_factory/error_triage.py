@@ -499,6 +499,7 @@ def _open_tickets_conn(db_path: Path | str | None = None) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=5000;")
         _ensure_triage_tickets_schema(conn)
         conn.commit()
@@ -583,7 +584,11 @@ def build_actionable_fix_ticket(
     loc_label = f"{affected_file}:{affected_lines}" if affected_lines else (affected_file or clean_source)
 
     src_lower = clean_source.lower()
-    if any(tok in src_lower for tok in ("browser", "client", "js", "window.onerror", "unhandledrejection")):
+    if any(tok in src_lower for tok in ("timeout", "connection_error")):
+        simple_summary = (
+            f"Se agotó el tiempo de espera o falló la conexión con el servidor local ({loc_label}): {first_line}"
+        )
+    elif any(tok in src_lower for tok in ("browser", "client", "js", "window.onerror", "unhandledrejection")):
         simple_summary = f"Ocurrió un error en la interfaz del navegador ({loc_label}): {first_line}"
     elif "500" in src_lower or "fetch" in src_lower:
         simple_summary = f"El servidor respondió con error interno (HTTP 500) en {loc_label}: {first_line}"
@@ -609,14 +614,16 @@ def build_actionable_fix_ticket(
         f"3. Verifica con:\n   ruff check {ruff_target}\n   pytest -q --no-cov {target_test}\n"
     )
 
-    now_iso = datetime.now(UTC).isoformat()
+    now_dt = datetime.now(UTC)
+    now_iso = now_dt.isoformat()
+    five_min_ago_iso = (now_dt - timedelta(minutes=5)).isoformat()
     conn = _open_tickets_conn(db_path)
     try:
         existing = conn.execute(
             "SELECT * FROM triage_tickets "
-            "WHERE error_signature = ? AND status IN ('pendiente', 'reparando') "
+            "WHERE error_signature = ? AND (status IN ('pendiente', 'reparando') OR updated_at >= ?) "
             "ORDER BY id DESC LIMIT 1;",
-            (sig,),
+            (sig, five_min_ago_iso),
         ).fetchone()
         if existing is not None:
             conn.execute(
@@ -675,7 +682,7 @@ def list_triage_tickets(
     bounded = max(1, min(int(limit), 200))
     conn = _open_tickets_conn(db_path)
     try:
-        if status is not None:
+        if status is not None and str(status).strip().lower() not in {"", "all"}:
             clean_st = str(status).strip().lower()
             if clean_st not in TICKET_VALID_STATUSES:
                 raise ValueError(f"Estado de ticket inválido: {status!r}")
@@ -799,6 +806,9 @@ def count_triage_solutions(
     init_telemetry_db(db_path=resolved)
     conn = sqlite3.connect(str(resolved), timeout=5.0)
     try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
         row = conn.execute(
             f"SELECT COUNT(*) FROM triage_solutions {where_sql};",
             tuple(params),

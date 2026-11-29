@@ -9341,5 +9341,102 @@ def test_drain_queue_endpoint_and_autonomous_history_merge(tmp_path: Path) -> No
         store.close()
 
 
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_telemetry_client_error_processes_and_restart_endpoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_factory import dashboard as dash_mod
+    from agent_factory.dashboard import DASHBOARD_HTML, start_dashboard_server
+    from agent_factory.orchestrator import Orchestrator
+
+    for marker in (
+        'id="system-health-btn"',
+        'id="system-health-modal"',
+        'id="server-busy-pill"',
+        'id="system-restart-btn"',
+        "🩺 Salud y Procesos",
+        "🛠️ Que Liwi lo resuelva",
+    ):
+        assert marker in DASHBOARD_HTML
+
+    store = SqliteEventStore(str(tmp_path / "factory.db"))
+    orch = Orchestrator(store=store, llm=FakeLLM())
+    telemetry_db = tmp_path / "telemetry.db"
+
+    fake_procs = [
+        {
+            "pid": 999991,
+            "name": "pytest.exe",
+            "role": "Staging / Pruebas",
+            "elapsed_seconds": 42,
+            "memory_mb": 120.5,
+        }
+    ]
+    monkeypatch.setattr(dash_mod, "list_active_factory_processes", lambda **kwargs: list(fake_procs))
+
+    server, thread, base_url = start_dashboard_server(orchestrator=orch, port=0)
+    server.controller._resolve_idea_db_path = lambda: telemetry_db  # type: ignore[method-assign]
+    try:
+        # 1. Structured POST /api/telemetry/client-error + 5-min deduplication
+        c1, d1 = _http_json(
+            f"{base_url}/api/telemetry/client-error",
+            method="POST",
+            body={
+                "endpoint": "/api/ideas",
+                "error_type": "fetch_timeout",
+                "elapsed_ms": 15000,
+            },
+        )
+        assert c1 == 200
+        assert d1["ok"] is True
+        assert d1["ticket"]["deduplicated"] is False
+
+        c2, d2 = _http_json(
+            f"{base_url}/api/telemetry/client-error",
+            method="POST",
+            body={
+                "endpoint": "/api/ideas",
+                "error_type": "fetch_timeout",
+                "elapsed_ms": 15000,
+            },
+        )
+        assert c2 == 200
+        assert d2["ticket"]["deduplicated"] is True
+        assert d2["ticket"]["occurrences"] == 2
+
+        # 2. GET /api/system/processes
+        p_code, p_data = _http_json(f"{base_url}/api/system/processes")
+        assert p_code == 200
+        assert p_data["ok"] is True
+        assert p_data["processes"][0]["pid"] == 999991
+
+        # 3. Security guard on POST /api/system/processes/<pid>/kill
+        k_self_code, _ = _http_json(
+            f"{base_url}/api/system/processes/{os.getpid()}/kill",
+            method="POST",
+        )
+        assert k_self_code == 403
+
+        k_unknown_code, _ = _http_json(
+            f"{base_url}/api/system/processes/888888/kill",
+            method="POST",
+        )
+        assert k_unknown_code == 403
+
+        # 4. POST /api/system/restart returns 202 Accepted
+        r_code, r_data = _http_json(f"{base_url}/api/system/restart", method="POST")
+        assert r_code == 202
+        assert r_data["restarting"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.controller.wait_for_idle(timeout=5.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
+        store.close()
+
+
 
 

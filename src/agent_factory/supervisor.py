@@ -15,12 +15,31 @@ from pathlib import Path
 from typing import Any
 
 RESTART_EXIT_CODE: int = 42
+RESTART_FLAG_FILENAME: str = ".liwi-restart-requested"
 DEFAULT_RESTART_DELAY_SECONDS: float = 1.5
 DEFAULT_STARTUP_HEALTH_TIMEOUT_SECONDS: float = 25.0
 DEFAULT_HEALTHCHECK_URL: str = "http://127.0.0.1:8000/api/autonomous/status"
 
 logger = logging.getLogger(__name__)
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def ensure_sqlite_wal_mode(db_path: Path | str | None = None) -> None:
+    """Initialize SQLite WAL, synchronous=NORMAL, and busy_timeout=5000 on telemetry DB."""
+    import sqlite3
+
+    target = Path(db_path).resolve() if db_path is not None else (Path.cwd() / "data" / "telemetry.db")
+    if str(db_path) == ":memory:":
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=5.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _check_health_200(url: str, *, timeout: float = 2.0) -> bool:
@@ -214,10 +233,20 @@ def run_supervisor(
     """Run `python -m agent_factory` in a loop with 12s startup watchdog and exit-42 restart."""
     cmd = [executable or sys.executable, "-m", "agent_factory", *list(args or ())]
     eff_repo = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
+    restart_flag = eff_repo / "data" / RESTART_FLAG_FILENAME
+    try:
+        ensure_sqlite_wal_mode(db_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("SQLite WAL init skipped: %s", exc)
     checker = health_check_fn if health_check_fn is not None else _check_health_200
     rolled_back_once = False
 
     while True:
+        if restart_flag.exists():
+            try:
+                restart_flag.unlink()
+            except OSError:
+                pass
         try:
             if spawn_fn is not None:
                 proc = spawn_fn(cmd)
@@ -241,6 +270,13 @@ def run_supervisor(
         else:
             rolled_back_once = False
         _notify_supervisor_event(notifier, exit_code=exit_code)
+        flag_requested = restart_flag.exists()
+        if flag_requested:
+            try:
+                restart_flag.unlink()
+            except OSError:
+                pass
+            exit_code = RESTART_EXIT_CODE
         if exit_code != RESTART_EXIT_CODE:
             return exit_code
         sleep_fn(float(restart_delay_seconds))
