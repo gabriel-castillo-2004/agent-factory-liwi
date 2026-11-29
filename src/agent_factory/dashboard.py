@@ -643,10 +643,23 @@ class DashboardController:
     def _extract_last_error(
         self, status: ProjectStatus, events: Sequence[Event]
     ) -> str | None:
+        if status.state == ProjectState.DELIVERED:
+            for ev in reversed(events):
+                if ev.type in (EventType.PROJECT_DELIVERED, EventType.PROJECT_RETRIED):
+                    return None
+                if ev.type == EventType.PHASE_ERROR:
+                    detail = str((ev.payload or {}).get("detail", "")).strip()
+                    if detail:
+                        return redact_secrets(detail, extra_secrets=self.secrets_to_redact)
+                if ev.type == EventType.PROJECT_FAILED:
+                    reason = str((ev.payload or {}).get("reason", "")).strip()
+                    if reason:
+                        return redact_secrets(reason, extra_secrets=self.secrets_to_redact)
+            return None
         if status.failure_reason:
             return redact_secrets(status.failure_reason, extra_secrets=self.secrets_to_redact)
         for ev in reversed(events):
-            if ev.type == EventType.PROJECT_RETRIED:
+            if ev.type in (EventType.PROJECT_RETRIED, EventType.PROJECT_DELIVERED):
                 break
             if ev.type == EventType.PHASE_ERROR:
                 detail = str((ev.payload or {}).get("detail", "")).strip()

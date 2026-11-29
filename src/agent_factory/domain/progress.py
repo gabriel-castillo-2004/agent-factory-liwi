@@ -4,7 +4,7 @@ from collections.abc import Sequence
 
 from agent_factory.domain.events import Event, EventType
 from agent_factory.domain.models import ProjectLinks, ProjectStatus, TestCounts
-from agent_factory.domain.states import ProjectState, validate_transition
+from agent_factory.domain.states import ProjectState, reconcile_state, validate_transition
 
 STATE_BASE_PROGRESS: dict[ProjectState, int] = {
     ProjectState.IDLE: 0,
@@ -191,7 +191,10 @@ def project_status_from_events(project_id: str, events: Sequence[Event]) -> Proj
             )
 
         elif event.type == EventType.PROJECT_DELIVERED:
-            validate_transition(current_state, ProjectState.DELIVERED)
+            if current_state == ProjectState.WAITING_APPROVAL:
+                reconcile_state(current_state, ProjectState.DELIVERED)
+            else:
+                validate_transition(current_state, ProjectState.DELIVERED)
             current_state = ProjectState.DELIVERED
             last_progress = 100
             if "repo_url" in payload or "deploy_url" in payload:

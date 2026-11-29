@@ -10025,17 +10025,14 @@ def test_http_files_retry_and_resume_on_waiting_approval_with_build(tmp_path: Pa
         assert res_body["status"]["state"] == "BUILDING"
         assert orch.get_status(pid_resume).state == ProjectState.BUILDING
 
-        # 4. Corrupt historical log (WAITING_APPROVAL -> DELIVERED) does not 500 on /files or /retry
+        # 4. Legacy WAITING_APPROVAL -> DELIVERED log normalizes to DELIVERED with no residual error
         cf_code, cf_body = _http_json(f"{base_url}/api/projects/{pid_corrupt}/files")
         assert cf_code == 200
         assert "app.py" in cf_body["files"]
-        cr_code, cr_body = _http_json(
-            f"{base_url}/api/projects/{pid_corrupt}/retry",
-            method="POST",
-            body={"clean_workspace": False},
-        )
-        assert cr_code == 200
-        assert cr_body["status"]["state"] == "BUILDING"
+        cd_code, cd_body = _http_json(f"{base_url}/api/projects/{pid_corrupt}")
+        assert cd_code == 200
+        assert cd_body["status"]["state"] == "DELIVERED"
+        assert cd_body["status"]["last_error"] is None
     finally:
         server.shutdown()
         server.server_close()
