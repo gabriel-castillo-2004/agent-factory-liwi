@@ -752,6 +752,77 @@ class DashboardController:
             pass
         return base
 
+    def _safe_get_status(
+        self,
+        project_id: str,
+        events: Sequence[Event] | None = None,
+    ) -> ProjectStatus:
+        """Read ProjectStatus, falling back to safe event-log scan if historical log has an IllegalTransition."""
+        try:
+            return self.orchestrator.get_status(
+                project_id,
+                notify_publisher=False,
+                notify_notifier=False,
+            )
+        except IllegalTransition as exc:
+            logger.warning(
+                "get_status IllegalTransition for %s; using safe read-only projection: %s",
+                project_id,
+                exc,
+            )
+            ev_list = (
+                list(events)
+                if events is not None
+                else list(self.orchestrator.store.get_events(project_id))
+            )
+            name = ""
+            objective = ""
+            plan_hash: str | None = None
+            ws_path: str | None = None
+            state = ProjectState.INTERVIEW
+            for ev in ev_list:
+                pl = ev.payload if isinstance(ev.payload, Mapping) else {}
+                if ev.type == EventType.PROJECT_CREATED:
+                    name = str(pl.get("display_name") or pl.get("title") or pl.get("name") or name)
+                    objective = str(pl.get("objective") or objective)
+                    if pl.get("external_workspace_path"):
+                        ws_path = str(pl["external_workspace_path"]).strip() or ws_path
+                    try:
+                        state = ProjectState(pl.get("state", ProjectState.INTERVIEW))
+                    except ValueError:
+                        state = ProjectState.INTERVIEW
+                elif ev.type == EventType.PROJECT_RENAMED:
+                    if pl.get("name"):
+                        name = str(pl["name"]).strip()
+                elif ev.type == EventType.PLAN_CREATED:
+                    plan_hash = str(pl.get("plan_hash") or plan_hash or "") or None
+                    state = ProjectState.WAITING_APPROVAL
+                elif ev.type in (EventType.APPROVAL_RECORDED, EventType.PROJECT_RETRIED):
+                    try:
+                        state = ProjectState(pl.get("to", ProjectState.BUILDING))
+                    except ValueError:
+                        state = ProjectState.BUILDING
+                elif ev.type == EventType.STATE_TRANSITIONED:
+                    try:
+                        state = ProjectState(pl["to"])
+                    except (KeyError, ValueError):
+                        pass
+                elif ev.type == EventType.PROJECT_DELIVERED:
+                    state = ProjectState.DELIVERED
+                elif ev.type == EventType.PROJECT_FAILED:
+                    state = ProjectState.FAILED
+            return ProjectStatus(
+                project_id=project_id,
+                name=_resolve_human_project_name(
+                    project_id, name, objective=objective, events=ev_list
+                ),
+                objective=objective,
+                state=state,
+                plan_hash=plan_hash,
+                workspace_path=ws_path,
+                progress_pct=100 if state == ProjectState.DELIVERED else 50,
+            )
+
     def _serialize_summary(
         self,
         project_id: str,
@@ -861,11 +932,7 @@ class DashboardController:
                 events = self.orchestrator.store.get_events(pid)
                 if not events:
                     continue
-                status = self.orchestrator.get_status(
-                    pid,
-                    notify_publisher=False,
-                    notify_notifier=False,
-                )
+                status = self._safe_get_status(pid, events)
                 try:
                     has_plan = self.orchestrator.get_plan(pid) is not None
                 except Exception as plan_exc:  # noqa: BLE001
@@ -937,7 +1004,7 @@ class DashboardController:
             reconciled = (False, None, False)
 
         try:
-            status = self.orchestrator.get_status(project_id)
+            status = self._safe_get_status(project_id, events)
         except Exception as exc:  # noqa: BLE001
             logger.warning("get_project_detail get_status failed for %s: %s", project_id, exc)
             status = ProjectStatus(
@@ -1603,7 +1670,7 @@ class DashboardController:
                 )
                 sc = eval_res.get("scorecard") or {}
                 if not force_polish and sc.get("passed"):
-                    updated = self.orchestrator.get_status(project_id)
+                    updated = self._safe_get_status(project_id)
                     return {
                         "ok": True,
                         "project_id": project_id,
@@ -2211,7 +2278,7 @@ class DashboardController:
         ws_dir = ws_mgr.get_workspace_dir(project_id) if ws_mgr is not None else None
         prune_orphan_worktrees(ws_dir)
 
-        status = self.orchestrator.get_status(project_id)
+        status = self._safe_get_status(project_id, events)
         has_build = self._has_existing_build(project_id, events)
 
         if status.state == ProjectState.DELIVERED:
@@ -2230,7 +2297,7 @@ class DashboardController:
             }
 
         has_prior_change_or_build = has_build and any(
-            ev.type in (EventType.PROJECT_DELIVERED, EventType.APPROVAL_RECORDED)
+            ev.type in (EventType.PROJECT_DELIVERED, EventType.APPROVAL_RECORDED, EventType.PLAN_CREATED)
             or (
                 ev.type == EventType.STATE_TRANSITIONED
                 and str((ev.payload or {}).get("to") or "")
@@ -2267,7 +2334,7 @@ class DashboardController:
                     )
                 )
                 self._invalidate_projects_cache(project_id)
-                updated = self.orchestrator.get_status(project_id)
+                updated = self._safe_get_status(project_id)
                 background_started = False
                 if self.build_worker is not None:
                     def _run_resume_build() -> None:
@@ -2326,11 +2393,21 @@ class DashboardController:
                 raise ProjectConflictError(
                     f"Project '{project_id}' already has an active background operation"
                 )
-            cur_retry_status = self.orchestrator.get_status(project_id)
+            has_corrupt_log = False
+            try:
+                cur_retry_status = self.orchestrator.get_status(
+                    project_id, notify_publisher=False, notify_notifier=False
+                )
+            except IllegalTransition:
+                has_corrupt_log = True
+                cur_retry_status = self._safe_get_status(project_id, events)
             if (
                 not clean_workspace
-                and cur_retry_status.state in (RETRYABLE_SOURCE_STATES | {ProjectState.WAITING_APPROVAL})
                 and self._has_existing_build(project_id, events)
+                and (
+                    cur_retry_status.state == ProjectState.WAITING_APPROVAL
+                    or has_corrupt_log
+                )
             ):
                 _path = reconcile_state(
                     cur_retry_status.state,
@@ -2354,7 +2431,7 @@ class DashboardController:
                     )
                 )
                 self._invalidate_projects_cache(project_id)
-                updated = self.orchestrator.get_status(project_id)
+                updated = self._safe_get_status(project_id)
                 if self.build_worker is not None and self.build_worker.queue is not None:
                     self.build_worker.queue.remove(project_id)
                 return {
@@ -17513,6 +17590,7 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
         if len(parts) == 2 and parts[1] in {
             "approve",
             "retry",
+            "resume",
             "recover",
             "message",
             "start",
@@ -18259,6 +18337,7 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
         if pid is None or action not in {
             "approve",
             "retry",
+            "resume",
             "recover",
             "message",
             "start",
@@ -18283,6 +18362,12 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(raw_clean, bool):
                     raise TypeError("El campo 'clean_workspace' debe ser booleano.")
                 result = ctrl.retry_project(pid, clean_workspace=raw_clean)
+            elif action == "resume":
+                body = self._read_json_body()
+                raw_clean = body.get("clean_workspace", False)
+                if not isinstance(raw_clean, bool):
+                    raise TypeError("El campo 'clean_workspace' debe ser booleano.")
+                result = ctrl.resume_project(pid, clean_workspace=raw_clean)
             elif action == "recover":
                 self._drain_body()
                 result = ctrl.recover_project(pid)

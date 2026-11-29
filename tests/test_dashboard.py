@@ -9940,3 +9940,106 @@ def test_files_no_transition_on_waiting_approval_with_build(tmp_path: Path) -> N
         if thread.is_alive():
             thread.join(timeout=2.0)
         store.close()
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_http_files_retry_and_resume_on_waiting_approval_with_build(tmp_path: Path) -> None:
+    store = SqliteEventStore(db_path=tmp_path / "http_wait_build.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "workspaces")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+
+    now = datetime(2026, 11, 29, 14, 0, tzinfo=UTC)
+
+    def _setup_waiting_approval(pid: str) -> None:
+        orch.create_project(pid, "Descargador de Música YouTube", "Descarga audio")
+        ws_dir = ws_mgr.create_workspace(pid)
+        (ws_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+        for frm, to in (
+            (ProjectState.INTERVIEW, ProjectState.DEBATE),
+            (ProjectState.DEBATE, ProjectState.MEDIATION),
+        ):
+            store.append(
+                create_event(
+                    pid,
+                    EventType.STATE_TRANSITIONED,
+                    {"from": frm.value, "to": to.value},
+                    at=now,
+                )
+            )
+        store.append(
+            create_event(
+                pid,
+                EventType.PLAN_CREATED,
+                {"to": ProjectState.WAITING_APPROVAL.value, "plan_hash": "h789"},
+                at=now,
+            )
+        )
+
+    pid_retry = "proj-http-retry"
+    pid_resume = "proj-http-resume"
+    pid_corrupt = "proj-http-corrupt"
+    _setup_waiting_approval(pid_retry)
+    _setup_waiting_approval(pid_resume)
+    _setup_waiting_approval(pid_corrupt)
+    # Simulate historical IllegalTransition (WAITING_APPROVAL -> PROJECT_DELIVERED)
+    store.append(
+        create_event(
+            pid_corrupt,
+            EventType.PROJECT_DELIVERED,
+            {"repo_url": "https://example.com/repo", "deploy_url": "https://example.com"},
+            at=now,
+        )
+    )
+
+    server, thread, base_url = start_dashboard_server(
+        orchestrator=orch,
+        workspace_manager=ws_mgr,
+        port=0,
+    )
+    try:
+        # 1. GET /files is 100% read-only and returns 200
+        f_code, f_body = _http_json(f"{base_url}/api/projects/{pid_retry}/files")
+        assert f_code == 200
+        assert "app.py" in f_body["files"]
+        assert orch.get_status(pid_retry).state == ProjectState.WAITING_APPROVAL
+
+        # 2. POST /retry transitions WAITING_APPROVAL -> BUILDING and persists
+        r_code, r_body = _http_json(
+            f"{base_url}/api/projects/{pid_retry}/retry",
+            method="POST",
+            body={"clean_workspace": False},
+        )
+        assert r_code == 200
+        assert r_body["status"]["state"] == "BUILDING"
+        assert orch.get_status(pid_retry).state == ProjectState.BUILDING
+
+        # 3. POST /resume transitions WAITING_APPROVAL -> BUILDING (stage 4) and persists
+        res_code, res_body = _http_json(
+            f"{base_url}/api/projects/{pid_resume}/resume",
+            method="POST",
+            body={"clean_workspace": False},
+        )
+        assert res_code == 200
+        assert res_body["stage"] == 4
+        assert res_body["status"]["state"] == "BUILDING"
+        assert orch.get_status(pid_resume).state == ProjectState.BUILDING
+
+        # 4. Corrupt historical log (WAITING_APPROVAL -> DELIVERED) does not 500 on /files or /retry
+        cf_code, cf_body = _http_json(f"{base_url}/api/projects/{pid_corrupt}/files")
+        assert cf_code == 200
+        assert "app.py" in cf_body["files"]
+        cr_code, cr_body = _http_json(
+            f"{base_url}/api/projects/{pid_corrupt}/retry",
+            method="POST",
+            body={"clean_workspace": False},
+        )
+        assert cr_code == 200
+        assert cr_body["status"]["state"] == "BUILDING"
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.controller.wait_for_idle(timeout=5.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
+        store.close()

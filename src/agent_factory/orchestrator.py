@@ -2469,17 +2469,22 @@ class Orchestrator:
                 project_id, status=status, workspace_manager=workspace_manager
             )
         except (IllegalTransition, ValueError):
-            ws_dir = self._resolve_project_workspace_dir(
-                project_id, status=None, workspace_manager=workspace_manager
-            )
+            ws_dir = None
+            for ev in reversed(events):
+                raw_ext = (ev.payload or {}).get("external_workspace_path")
+                if raw_ext:
+                    cand = Path(str(raw_ext).strip())
+                    if cand.exists() and cand.is_dir():
+                        ws_dir = cand
+                        break
             if ws_dir is None:
-                for ev in reversed(events):
-                    raw_ext = (ev.payload or {}).get("external_workspace_path")
-                    if raw_ext:
-                        cand = Path(str(raw_ext).strip())
-                        if cand.exists() and cand.is_dir():
-                            ws_dir = cand
-                            break
+                eff_ws_mgr = (
+                    workspace_manager if workspace_manager is not None else self.workspace_manager
+                )
+                if eff_ws_mgr is not None:
+                    cand = eff_ws_mgr.get_workspace_dir(project_id)
+                    if cand.exists() and cand.is_dir():
+                        ws_dir = cand
         if ws_dir is None:
             return []
         return list_workspace_files(ws_dir)
