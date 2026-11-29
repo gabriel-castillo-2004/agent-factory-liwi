@@ -13,6 +13,8 @@ import math
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -46,7 +48,7 @@ from agent_factory.orchestrator import (
 from agent_factory.ports.code_agent import CodeAgentError
 from agent_factory.ports.llm import LLMError
 from agent_factory.ports.runner import CommandTimeoutError, Runner
-from agent_factory.runtime_runner import LocalAppError, LocalAppRunner
+from agent_factory.runtime_runner import LocalAppError, LocalAppRunner, LocalAppStatus
 from agent_factory.scaffold import TemplateScaffold
 from agent_factory.secrets import redact_secrets
 from agent_factory.self_improver import FactorySelfImprover
@@ -176,6 +178,62 @@ def prune_orphan_worktrees(
     return cleaned
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            process_query_limited_info = 0x1000
+            handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _is_pid_alive_and_listening(pid: int, port: int) -> bool:
+    if pid <= 0 or port <= 0 or not _is_pid_alive(pid):
+        return False
+    try:
+        with socket.create_connection((LOOPBACK_HOST, int(port)), timeout=0.35):
+            return True
+    except OSError:
+        return False
+
+
+def _terminate_detached_pid(pid: int) -> None:
+    if pid <= 0 or pid == os.getpid() or not _is_pid_alive(pid):
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/PID", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        return
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        pass
+
+
 class ProjectNotFoundError(LookupError):
     """Raised when a requested project does not exist in store or workspaces."""
 
@@ -288,6 +346,9 @@ class DashboardController:
         self._active_ops: dict[str, dict[str, Any]] = {}
         self._project_threads: dict[str, threading.Thread] = {}
         self._op_seq = 0
+        self._local_apps_state_lock = threading.Lock()
+        self._reconnected_local_apps: dict[str, dict[str, Any]] = {}
+        self.reconcile_running_local_apps()
         self._threads: list[threading.Thread] = []
         self._self_improver: FactorySelfImprover | None = self_improver
         self._staging_manager: StagingManager | None = staging_manager
@@ -722,20 +783,104 @@ class DashboardController:
                     mgr.register_external_workspace(project_id, ext_path)
         return ws_mgr
 
+    def _running_local_apps_path(self) -> Path:
+        if self.chats_dir is not None:
+            return self.chats_dir.parent / "running_local_apps.json"
+        si = getattr(self, "_self_improver", None) or getattr(self, "self_improver", None)
+        if si is not None and getattr(si, "repo_root", None):
+            return Path(si.repo_root).resolve() / "data" / "running_local_apps.json"
+        return Path("data/running_local_apps.json").resolve()
+
+    def _load_running_local_apps(self) -> dict[str, dict[str, Any]]:
+        state_path = self._running_local_apps_path()
+        if not state_path.is_file():
+            return {}
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, Mapping):
+            return {}
+        cleaned: dict[str, dict[str, Any]] = {}
+        for slug, item in raw.items():
+            if isinstance(slug, str) and isinstance(item, Mapping):
+                cleaned[slug] = dict(item)
+        return cleaned
+
+    def _save_running_local_apps(self, entries: Mapping[str, Mapping[str, Any]]) -> None:
+        try:
+            atomic_write_json(self._running_local_apps_path(), dict(entries))
+        except OSError as exc:
+            logger.debug("Could not persist running_local_apps.json: %s", exc)
+
+    def reconcile_running_local_apps(self) -> dict[str, dict[str, Any]]:
+        """Verify persisted detached local app PIDs and reconnect live ones without duplicating."""
+        with self._local_apps_state_lock:
+            persisted = self._load_running_local_apps()
+            alive: dict[str, dict[str, Any]] = {}
+            for slug, info in persisted.items():
+                try:
+                    pid = int(info.get("pid") or 0)
+                    port = int(info.get("port") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if _is_pid_alive_and_listening(pid, port):
+                    alive[slug] = dict(info)
+            self._reconnected_local_apps = dict(alive)
+            if len(alive) != len(persisted):
+                self._save_running_local_apps(alive)
+            return dict(alive)
+
     def _local_app_payload(self, project_id: str) -> dict[str, Any]:
-        """Return safe local_app summary dict for API projections."""
+        """Return safe local_app summary dict for API projections, reconnecting detached PIDs."""
         if self.local_runner.workspace_manager is None:
             ws_mgr = self._resolve_workspace_manager() or getattr(
                 self.orchestrator, "workspace_manager", None
             )
             if ws_mgr is None:
-                return {"running": False, "url": None, "app_type": "unknown"}
-            self.local_runner.workspace_manager = ws_mgr
+                ws_mgr = None
+            else:
+                self.local_runner.workspace_manager = ws_mgr
         try:
-            self._sync_external_workspace(project_id)
-            return self.local_runner.get_status(project_id).to_api_dict()
+            if self.local_runner.workspace_manager is not None:
+                self._sync_external_workspace(project_id)
+                status = self.local_runner.get_status(project_id)
+                if status.running:
+                    return status.to_api_dict()
         except (SandboxViolationError, ValueError, OSError):
-            return {"running": False, "url": None, "app_type": "unknown"}
+            status = LocalAppStatus(running=False, url=None, app_type="unknown")
+        else:
+            if self.local_runner.workspace_manager is None:
+                status = LocalAppStatus(running=False, url=None, app_type="unknown")
+
+        with self._local_apps_state_lock:
+            reconn = self._reconnected_local_apps.get(project_id)
+            if reconn is None:
+                persisted = self._load_running_local_apps()
+                reconn = persisted.get(project_id)
+            if reconn is not None:
+                try:
+                    pid = int(reconn.get("pid") or 0)
+                    port = int(reconn.get("port") or 0)
+                except (TypeError, ValueError):
+                    pid, port = 0, 0
+                if _is_pid_alive_and_listening(pid, port):
+                    self._reconnected_local_apps[project_id] = dict(reconn)
+                    payload: dict[str, Any] = {
+                        "running": True,
+                        "url": reconn.get("url") or f"http://{LOOPBACK_HOST}:{port}",
+                        "app_type": reconn.get("app_type") or "python_local",
+                    }
+                    if reconn.get("lan_url"):
+                        payload["lan_url"] = reconn["lan_url"]
+                    return payload
+                self._reconnected_local_apps.pop(project_id, None)
+                persisted = self._load_running_local_apps()
+                if project_id in persisted:
+                    persisted.pop(project_id, None)
+                    self._save_running_local_apps(persisted)
+
+        return status.to_api_dict()
 
     def _find_custom_logo(self, project_id: str) -> tuple[Path, str] | None:
         """Locate contained custom logo file for project_id in self.logos_dir (INV-22)."""
@@ -2017,19 +2162,50 @@ class DashboardController:
                 )
             if self.local_runner.workspace_manager is None:
                 self.local_runner.workspace_manager = ws_mgr
-            try:
-                local_status = self.local_runner.start(project_id, install_deps=True)
-            except (LocalAppError, SandboxViolationError, ValueError) as exc:
-                clean_msg = redact_secrets(str(exc), extra_secrets=self.secrets_to_redact)
+            reconnected_payload = self._local_app_payload(project_id)
+            if reconnected_payload.get("running") and project_id in self._reconnected_local_apps:
+                info = self._reconnected_local_apps[project_id]
+                local_status = LocalAppStatus(
+                    running=True,
+                    url=str(info.get("url") or reconnected_payload.get("url") or ""),
+                    lan_url=info.get("lan_url"),
+                    app_type=str(info.get("app_type") or "python_local"),
+                    port=int(info.get("port") or 0) or None,
+                    pid=int(info.get("pid") or 0) or None,
+                )
+            else:
                 try:
-                    idea_engine.create_project_error_idea(
-                        project_id,
-                        clean_msg,
-                        db_path=self._resolve_idea_db_path(),
-                    )
-                except Exception as idea_exc:  # noqa: BLE001
-                    logger.debug("create_project_error_idea skipped for %s: %s", project_id, idea_exc)
-                raise ProjectConflictError(clean_msg) from exc
+                    try:
+                        local_status = self.local_runner.start(
+                            project_id, install_deps=True, detached=True
+                        )
+                    except TypeError:
+                        local_status = self.local_runner.start(project_id, install_deps=True)
+                except (LocalAppError, SandboxViolationError, ValueError) as exc:
+                    clean_msg = redact_secrets(str(exc), extra_secrets=self.secrets_to_redact)
+                    try:
+                        idea_engine.create_project_error_idea(
+                            project_id,
+                            clean_msg,
+                            db_path=self._resolve_idea_db_path(),
+                        )
+                    except Exception as idea_exc:  # noqa: BLE001
+                        logger.debug("create_project_error_idea skipped for %s: %s", project_id, idea_exc)
+                    raise ProjectConflictError(clean_msg) from exc
+                if local_status.running and local_status.pid and local_status.port:
+                    entry = {
+                        "slug": project_id,
+                        "pid": int(local_status.pid),
+                        "port": int(local_status.port),
+                        "url": local_status.url or f"http://{LOOPBACK_HOST}:{local_status.port}",
+                        "lan_url": local_status.lan_url,
+                        "app_type": local_status.app_type,
+                    }
+                    with self._local_apps_state_lock:
+                        persisted = self._load_running_local_apps()
+                        persisted[project_id] = entry
+                        self._reconnected_local_apps[project_id] = dict(entry)
+                        self._save_running_local_apps(persisted)
 
         updated = self.orchestrator.get_status(project_id) if events else None
         summary = (
@@ -2060,6 +2236,18 @@ class DashboardController:
         if self.local_runner.workspace_manager is None:
             self.local_runner.workspace_manager = ws_mgr
         local_status = self.local_runner.stop(project_id)
+        with self._local_apps_state_lock:
+            reconn = self._reconnected_local_apps.pop(project_id, None)
+            persisted = self._load_running_local_apps()
+            persisted_entry = persisted.pop(project_id, None)
+            if persisted_entry is not None:
+                self._save_running_local_apps(persisted)
+        target_info = reconn or persisted_entry
+        if isinstance(target_info, Mapping) and target_info.get("pid"):
+            try:
+                _terminate_detached_pid(int(target_info["pid"]))
+            except (TypeError, ValueError):
+                pass
         updated = self.orchestrator.get_status(project_id) if events else None
         summary = (
             self._serialize_summary(

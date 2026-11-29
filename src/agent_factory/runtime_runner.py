@@ -131,6 +131,7 @@ class LocalAppStatus(BaseModel):
     lan_url: str | None = None
     app_type: str = "unknown"
     port: int | None = None
+    pid: int | None = None
 
     def to_api_dict(self) -> dict[str, object]:
         """Serialize public API payload expected under local_app."""
@@ -182,6 +183,8 @@ class _RunningAppProcess:
     serve_dir: Path
     stderr_lines: deque[str] = field(default_factory=lambda: deque(maxlen=50))
     stderr_thread: threading.Thread | None = None
+    detached: bool = False
+    log_path: Path | None = None
 
 
 def detect_local_lan_ip() -> str | None:
@@ -1251,6 +1254,7 @@ class LocalAppRunner:
                     lan_url=entry.lan_url,
                     app_type=entry.app_type,
                     port=entry.port,
+                    pid=entry.process.pid,
                 )
         return LocalAppStatus(running=False, url=None, lan_url=None, app_type=detected_type, port=None)
 
@@ -1260,6 +1264,12 @@ class LocalAppRunner:
         if entry.stderr_thread is not None and entry.stderr_thread.is_alive():
             entry.stderr_thread.join(timeout=1.0)
         useful = [line.strip() for line in entry.stderr_lines if line and line.strip()]
+        if not useful and entry.log_path is not None and entry.log_path.is_file():
+            try:
+                log_lines = entry.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                useful = [line.strip() for line in log_lines if line and line.strip()]
+            except OSError:
+                useful = []
         if not useful:
             return ""
         return self._redact(" | ".join(useful[-10:]))
@@ -1272,6 +1282,7 @@ class LocalAppRunner:
         readiness_timeout: float = DEFAULT_READINESS_TIMEOUT,
         install_deps: bool = False,
         dep_install_timeout: float = 180.0,
+        detached: bool = False,
     ) -> LocalAppStatus:
         """Start project_id app on a free 127.0.0.1 (or 0.0.0.0 in lan_mode) port (8081..8199) and wait until ready."""
         ws_dir = self._resolve_workspace_dir(project_id, workspace_dir)
@@ -1367,30 +1378,59 @@ class LocalAppRunner:
             )
             cmd = resolve_command(cmd, env=sub_env)
 
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(cwd),
-                    env=sub_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
+            log_path: Path | None = (ws_dir / ".liwi-local-app.log") if detached else None
+            log_file: Any = None
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(cwd),
+                "env": sub_env,
+                "stdin": subprocess.DEVNULL,
+                "close_fds": True,
+            }
+            if detached and log_path is not None:
+                log_file = log_path.open("a", encoding="utf-8", errors="replace")
+                popen_kwargs["stdout"] = log_file
+                popen_kwargs["stderr"] = log_file
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = (
+                        getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                        | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+                    )
+                else:
+                    popen_kwargs["start_new_session"] = True
+            else:
+                popen_kwargs.update(
+                    {
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.STDOUT,
+                        "text": True,
+                        "encoding": "utf-8",
+                        "errors": "replace",
+                    }
                 )
+
+            try:
+                proc = subprocess.Popen(cmd, **popen_kwargs)
             except (OSError, ValueError) as exc:
                 err_msg = self._redact(str(exc) or type(exc).__name__)
                 raise LocalAppError(f"Failed to start local app '{project_id}': {err_msg}") from None
+            finally:
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except OSError:
+                        pass
 
             stderr_lines: deque[str] = deque(maxlen=80)
-            reader = threading.Thread(
-                target=_drain_stderr,
-                args=(proc, stderr_lines),
-                name=f"local-app-stderr-{project_id}",
-                daemon=True,
-            )
-            reader.start()
+            reader: threading.Thread | None = None
+            if not detached:
+                reader = threading.Thread(
+                    target=_drain_stderr,
+                    args=(proc, stderr_lines),
+                    name=f"local-app-stderr-{project_id}",
+                    daemon=True,
+                )
+                reader.start()
             entry = _RunningAppProcess(
                 project_id=project_id,
                 process=proc,
@@ -1401,6 +1441,8 @@ class LocalAppRunner:
                 serve_dir=cwd,
                 stderr_lines=stderr_lines,
                 stderr_thread=reader,
+                detached=detached,
+                log_path=log_path,
             )
             self._processes[project_id] = entry
 
@@ -1421,6 +1463,7 @@ class LocalAppRunner:
                         lan_url=lan_url,
                         app_type=app_info.app_type,
                         port=port,
+                        pid=proc.pid,
                     )
             except OSError:
                 time.sleep(0.05)
@@ -1450,11 +1493,18 @@ class LocalAppRunner:
             detected_type = detect_workspace_app(Path(workspace_dir)).app_type
         return LocalAppStatus(running=False, url=None, app_type=detected_type, port=None)
 
-    def stop_all(self) -> None:
-        """Terminate all running managed local app processes without raising."""
+    def stop_all(self, *, include_detached: bool = False) -> None:
+        """Terminate managed local app processes without raising (detached apps survive by default)."""
         with self._lock:
-            entries = list(self._processes.values())
+            kept: dict[str, _RunningAppProcess] = {}
+            entries: list[_RunningAppProcess] = []
+            for pid_key, entry in self._processes.items():
+                if entry.detached and not include_detached:
+                    kept[pid_key] = entry
+                else:
+                    entries.append(entry)
             self._processes.clear()
+            self._processes.update(kept)
         for entry in entries:
             try:
                 _terminate_process_tree(entry.process)

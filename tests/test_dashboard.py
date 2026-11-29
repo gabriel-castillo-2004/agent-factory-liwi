@@ -10040,3 +10040,59 @@ def test_http_files_retry_and_resume_on_waiting_approval_with_build(tmp_path: Pa
         if thread.is_alive():
             thread.join(timeout=2.0)
         store.close()
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_detached_local_app_persistence_and_reconnection(tmp_path: Path) -> None:
+    from agent_factory.runtime_runner import LocalAppRunner
+
+    store = SqliteEventStore(db_path=tmp_path / "detached_app.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "workspaces")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "proj-detached-app"
+    orch.create_project(pid, "Detached App", "App local")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "index.html").write_text("<h1>Hola Detached</h1>\n", encoding="utf-8")
+
+    ctrl1 = DashboardController(
+        orchestrator=orch,
+        workspace_manager=ws_mgr,
+        chats_dir=tmp_path / "chats",
+    )
+    try:
+        started = ctrl1.start_local_app(pid)
+        assert started["ok"] is True
+        assert started["local_app"]["running"] is True
+        app_url = started["local_app"]["url"]
+
+        state_file = tmp_path / "running_local_apps.json"
+        assert state_file.is_file()
+        persisted = json.loads(state_file.read_text(encoding="utf-8"))
+        assert pid in persisted
+        assert int(persisted[pid]["pid"]) > 0
+        assert int(persisted[pid]["port"]) > 0
+        assert persisted[pid]["url"] == app_url
+        assert (ws_dir / ".liwi-local-app.log").is_file()
+
+        # Simulate Factory restart: stop_all() must NOT kill detached apps
+        ctrl1.local_runner.stop_all()
+
+        # New controller with empty LocalAppRunner reconnects automatically
+        ctrl2 = DashboardController(
+            orchestrator=orch,
+            workspace_manager=ws_mgr,
+            local_runner=LocalAppRunner(workspace_manager=ws_mgr),
+            chats_dir=tmp_path / "chats",
+        )
+        detail = ctrl2.get_project_detail(pid)
+        assert detail["local_app"]["running"] is True
+        assert detail["local_app"]["url"] == app_url
+
+        stopped = ctrl2.stop_local_app(pid)
+        assert stopped["local_app"]["running"] is False
+        persisted_after = json.loads(state_file.read_text(encoding="utf-8"))
+        assert pid not in persisted_after
+    finally:
+        ctrl1.local_runner.stop_all(include_detached=True)
+        store.close()
