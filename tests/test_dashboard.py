@@ -9613,5 +9613,165 @@ def test_dashboard_html_architecture_contract_and_parallel_agents_markers() -> N
     assert "architecture_contract" in DASHBOARD_HTML
 
 
+def test_atomic_write_json_writes_cleanly_and_leaves_no_temp_files(tmp_path: Path) -> None:
+    from agent_factory.dashboard import atomic_write_json
+
+    target = tmp_path / "nested" / "state.json"
+    atomic_write_json(target, {"step": 1, "title": "Proyecto Notas"})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"step": 1, "title": "Proyecto Notas"}
+    atomic_write_json(target, {"step": 2, "title": "Actualizado"})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"step": 2, "title": "Actualizado"}
+    assert [p.name for p in target.parent.iterdir()] == ["state.json"]
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_get_project_detail_returns_200_on_corrupt_plan_and_humanizes_slug_title(
+    tmp_path: Path,
+) -> None:
+    store = SqliteEventStore(db_path=tmp_path / "corrupt_detail.db")
+    orch = Orchestrator(store=store, llm=FakeLLM())
+    slug = "quiero-una-aplicacion-notas"
+    orch.create_project(slug, slug, "")
+    orch.get_plan = lambda _pid: (_ for _ in ()).throw(ValueError("Expecting value: char 0"))  # type: ignore[method-assign]
+    orch.get_spec = lambda _pid: (_ for _ in ()).throw(ValueError("Corrupt spec JSON"))  # type: ignore[method-assign]
+
+    server, thread, base_url = start_dashboard_server(orchestrator=orch, port=0)
+    try:
+        code, detail = _http_json(f"{base_url}/api/projects/{slug}")
+        assert code == 200
+        assert detail["project_id"] == slug
+        assert detail["plan"] is None
+        assert detail["spec"]["objective"] == ""
+        assert detail["status"]["name"] == "Quiero Una Aplicacion Notas"
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.controller.wait_for_idle(timeout=5.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
+        store.close()
+
+
+def test_resume_project_prunes_orphan_worktrees_and_preserves_stage_4(tmp_path: Path) -> None:
+    store = SqliteEventStore(db_path=tmp_path / "resume_stage.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "workspaces")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "proj-resume-stage"
+    orch.create_project(pid, "App Resume", "Construye app")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "app").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "app" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    orphan_wt = ws_dir / ".worktrees" / "orphan-1"
+    orphan_wt.mkdir(parents=True, exist_ok=True)
+    (orphan_wt / "temp.txt").write_text("stale", encoding="utf-8")
+
+    now = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+    for frm, to in (
+        (ProjectState.INTERVIEW, ProjectState.DEBATE),
+        (ProjectState.DEBATE, ProjectState.MEDIATION),
+    ):
+        store.append(
+            create_event(
+                pid,
+                EventType.STATE_TRANSITIONED,
+                {"from": frm.value, "to": to.value},
+                at=now,
+            )
+        )
+    store.append(
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": ProjectState.WAITING_APPROVAL.value, "plan_hash": "abc123"},
+            at=now,
+        )
+    )
+    store.append(
+        create_event(
+            pid,
+            EventType.APPROVAL_RECORDED,
+            {"decision": "approved", "plan_hash": "abc123"},
+            at=now,
+        )
+    )
+    store.append(
+        create_event(
+            pid,
+            EventType.PROJECT_FAILED,
+            {"failed_from": ProjectState.BUILDING.value, "error": "Interrupted"},
+            at=now,
+        )
+    )
+
+    ctrl = DashboardController(orchestrator=orch, workspace_manager=ws_mgr)
+    res = ctrl.resume_project(pid)
+    assert not (ws_dir / ".worktrees").exists()
+    assert res["has_existing_build"] is True
+    assert res["stage"] == 4
+    assert res["status"]["state"] == "BUILDING"
+    store.close()
+
+
+def test_list_active_factory_processes_excludes_ide_and_server() -> None:
+    from agent_factory.dashboard import _is_factory_scoped_process
+
+    self_pid = 1000
+    parent_pid = 900
+    repo = "agent-factory-liwi"
+
+    # Main Antigravity IDE / Electron helpers must be excluded even if repo name appears
+    assert (
+        _is_factory_scoped_process(
+            "agy.EXE",
+            r'"C:\Program Files\Antigravity\agy.EXE" --folder-uri file:///c:/agent-factory-liwi',
+            ppid=500,
+            self_pid=self_pid,
+            parent_pid=parent_pid,
+            pid=2001,
+            repo_marker=repo,
+        )
+        is False
+    )
+    assert (
+        _is_factory_scoped_process(
+            "agy.exe",
+            r'"C:\Program Files\Antigravity\agy.exe" --type=renderer --ms-enable-electron-run-as-node',
+            ppid=2001,
+            self_pid=self_pid,
+            parent_pid=parent_pid,
+            pid=2002,
+            repo_marker=repo,
+        )
+        is False
+    )
+    # Self and supervisor parent excluded
+    assert (
+        _is_factory_scoped_process(
+            "python.exe",
+            "python -m agent_factory.supervisor",
+            ppid=1,
+            self_pid=self_pid,
+            parent_pid=parent_pid,
+            pid=parent_pid,
+            repo_marker=repo,
+        )
+        is False
+    )
+    # Factory-launched subagent CLI is included
+    assert (
+        _is_factory_scoped_process(
+            "agy.exe",
+            "agy.exe --headless --prompt build app in agent-factory-liwi",
+            ppid=self_pid,
+            self_pid=self_pid,
+            parent_pid=parent_pid,
+            pid=3001,
+            repo_marker=repo,
+        )
+        is True
+    )
+
+
 
 

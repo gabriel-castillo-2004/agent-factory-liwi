@@ -11,6 +11,10 @@ import json
 import logging
 import math
 import os
+import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import urllib.parse
 import uuid
@@ -23,9 +27,14 @@ from agent_factory import error_triage, idea_engine, telemetry, visual_qa_agent
 from agent_factory.adapters.github_vcs_adapter import VcsError
 from agent_factory.adapters.subprocess_runner import SubprocessRunner
 from agent_factory.builder import BuildWorker
-from agent_factory.domain.events import Event, EventType
-from agent_factory.domain.models import ApprovalEvent, ProjectStatus, validate_project_id
-from agent_factory.domain.states import IllegalTransition, ProjectState
+from agent_factory.domain.events import Event, EventType, create_event
+from agent_factory.domain.models import ApprovalEvent, ProjectStatus, Spec, validate_project_id
+from agent_factory.domain.states import (
+    RETRYABLE_SOURCE_STATES,
+    IllegalTransition,
+    ProjectState,
+    validate_transition,
+)
 from agent_factory.orchestrator import (
     BACKGROUND_OP_ORPHAN_SECONDS,
     ApprovalError,
@@ -55,6 +64,116 @@ from agent_factory.workspace import (
 logger = logging.getLogger(__name__)
 
 LOOPBACK_HOST = "127.0.0.1"
+
+
+def atomic_write_json(path: Path | str, data: Any) -> Path:
+    """Atomically write JSON data via temp file in same dir + flush + os.fsync + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(payload)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+        return target
+    except Exception:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _resolve_human_project_name(
+    project_id: str,
+    raw_name: str | None,
+    *,
+    objective: str | None = None,
+    events: Sequence[Event] = (),
+) -> str:
+    """Return a human-readable title if name is empty or equals the raw slug."""
+    candidate = str(raw_name or "").strip()
+    if candidate and candidate != project_id:
+        return candidate
+    obj = str(objective or "").strip()
+    if obj and obj != project_id:
+        first_line = obj.splitlines()[0].strip()
+        if first_line:
+            return first_line[:72].rstrip() + ("..." if len(first_line) > 72 else "")
+    for ev in reversed(events):
+        pl = ev.payload if isinstance(ev.payload, Mapping) else {}
+        for key in ("name", "title", "objective", "prompt"):
+            val = str(pl.get(key) or "").strip()
+            if val and val != project_id:
+                first_line = val.splitlines()[0].strip()
+                return first_line[:72].rstrip() + ("..." if len(first_line) > 72 else "")
+    words = [tok.capitalize() for tok in re.split(r"[-_]+", project_id.strip()) if tok]
+    return " ".join(words) if words else project_id
+
+
+def _stage_number_for_state(state: ProjectState) -> int:
+    if state in (ProjectState.IDLE, ProjectState.INTERVIEW, ProjectState.CHANGE_REQUEST):
+        return 1
+    if state in (ProjectState.DEBATE, ProjectState.MEDIATION):
+        return 2
+    if state == ProjectState.WAITING_APPROVAL:
+        return 3
+    if state in (ProjectState.BUILDING, ProjectState.VERIFYING):
+        return 4
+    if state == ProjectState.DELIVERED:
+        return 5
+    return 1
+
+
+def prune_orphan_worktrees(
+    workspace_dir: Path | str | None,
+    *,
+    repo_root: Path | str | None = None,
+) -> int:
+    """Run git worktree prune and remove leftover temp worktree directories."""
+    cleaned = 0
+    roots: list[Path] = []
+    for raw_root in (workspace_dir, repo_root):
+        if raw_root is None:
+            continue
+        p = Path(raw_root)
+        if p.exists() and (p / ".git").exists() and p not in roots:
+            roots.append(p)
+    for git_root in roots:
+        try:
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(git_root),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("git worktree prune skipped in %s: %s", git_root, exc)
+    if workspace_dir is not None:
+        ws = Path(workspace_dir)
+        if ws.exists() and ws.is_dir():
+            for child in list(ws.iterdir()):
+                if child.is_dir() and (
+                    child.name == ".worktrees"
+                    or child.name.startswith(("af_wt_", ".liwi-wt-"))
+                ):
+                    shutil.rmtree(child, ignore_errors=True)
+                    cleaned += 1
+    return cleaned
 
 
 class ProjectNotFoundError(LookupError):
@@ -674,6 +793,12 @@ class DashboardController:
             if not live_info.get("agents_count"):
                 live_info["agents_count"] = 2
         raw = status.model_dump(mode="json")
+        raw["name"] = _resolve_human_project_name(
+            project_id,
+            raw.get("name"),
+            objective=raw.get("objective"),
+            events=events,
+        )
         op_started_at: str | None = None
         if running:
             raw_op_started = str((active_op or {}).get("started_at") or "").strip()
@@ -733,7 +858,11 @@ class DashboardController:
                     notify_publisher=False,
                     notify_notifier=False,
                 )
-                has_plan = self.orchestrator.get_plan(pid) is not None
+                try:
+                    has_plan = self.orchestrator.get_plan(pid) is not None
+                except Exception as plan_exc:  # noqa: BLE001
+                    logger.warning("list_projects get_plan failed for %s: %s", pid, plan_exc)
+                    has_plan = False
                 summaries.append(
                     self._serialize_summary(pid, status, events, has_plan=has_plan)
                 )
@@ -791,22 +920,59 @@ class DashboardController:
         if not events:
             raise ProjectNotFoundError(f"Project '{project_id}' not found")
 
-        reconciled = self._reconcile_running_state(project_id)
-        if reconciled[2]:
-            events = self.orchestrator.store.get_events(project_id)
-        status = self.orchestrator.get_status(project_id)
-        self._sync_external_workspace(project_id, status)
-        spec = self.orchestrator.get_spec(project_id)
-        plan = self.orchestrator.get_plan(project_id)
-        if hasattr(self.orchestrator, "get_project_detail"):
-            orch_detail = self.orchestrator.get_project_detail(project_id)
-            raw_questions = orch_detail.get("questions", [])
-        else:
-            raw_questions = (
-                Orchestrator._extract_active_interview_questions(events)
-                if status.state == ProjectState.INTERVIEW
-                else []
+        try:
+            reconciled = self._reconcile_running_state(project_id)
+            if reconciled[2]:
+                events = self.orchestrator.store.get_events(project_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_detail reconcile failed for %s: %s", project_id, exc)
+            reconciled = (False, None, False)
+
+        try:
+            status = self.orchestrator.get_status(project_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_detail get_status failed for %s: %s", project_id, exc)
+            status = ProjectStatus(
+                project_id=project_id,
+                name=_resolve_human_project_name(project_id, None, events=events),
+                state=ProjectState.FAILED,
+                failure_reason=redact_secrets(
+                    str(exc) or exc.__class__.__name__,
+                    extra_secrets=self.secrets_to_redact,
+                ),
             )
+
+        try:
+            self._sync_external_workspace(project_id, status)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_detail sync_workspace failed for %s: %s", project_id, exc)
+
+        try:
+            spec = self.orchestrator.get_spec(project_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_detail get_spec failed for %s: %s", project_id, exc)
+            spec = Spec()
+
+        try:
+            plan = self.orchestrator.get_plan(project_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_detail get_plan failed for %s: %s", project_id, exc)
+            plan = None
+
+        try:
+            if hasattr(self.orchestrator, "get_project_detail"):
+                orch_detail = self.orchestrator.get_project_detail(project_id)
+                raw_questions = orch_detail.get("questions", [])
+            else:
+                raw_questions = (
+                    Orchestrator._extract_active_interview_questions(events)
+                    if status.state == ProjectState.INTERVIEW
+                    else []
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_detail questions failed for %s: %s", project_id, exc)
+            raw_questions = []
+
         clean_questions = (
             [q.strip() for q in raw_questions if isinstance(q, str) and q.strip()]
             if isinstance(raw_questions, Sequence)
@@ -815,24 +981,67 @@ class DashboardController:
             else []
         )
 
-        serialized_events = [
-            {
-                "id": ev.id,
-                "project_id": ev.project_id,
-                "type": ev.type,
-                "payload": _scrub_value(ev.payload, self.secrets_to_redact),
-                "at": ev.at.isoformat(),
-            }
-            for ev in events
-        ]
+        serialized_events: list[dict[str, Any]] = []
+        for ev in events:
+            try:
+                serialized_events.append(
+                    {
+                        "id": ev.id,
+                        "project_id": ev.project_id,
+                        "type": ev.type,
+                        "payload": _scrub_value(ev.payload, self.secrets_to_redact),
+                        "at": ev.at.isoformat() if hasattr(ev.at, "isoformat") else str(ev.at),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping corrupt event in %s: %s", project_id, exc)
 
-        summary = self._serialize_summary(
-            project_id,
-            status,
-            events,
-            has_plan=(plan is not None),
-            reconciled=reconciled,
-        )
+        try:
+            summary = self._serialize_summary(
+                project_id,
+                status,
+                events,
+                has_plan=(plan is not None),
+                reconciled=reconciled,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("get_project_detail _serialize_summary failed for %s: %s", project_id, exc)
+            summary = {
+                "project_id": project_id,
+                "name": _resolve_human_project_name(project_id, status.name, events=events),
+                "objective": status.objective,
+                "state": status.state.value,
+                "progress_pct": status.progress_pct,
+                "is_running": False,
+                "busy": False,
+                "local_app": {"running": False, "url": None, "app_type": "unknown"},
+                "logo_url": f"/api/projects/{project_id}/logo",
+                "active_model": None,
+                "active_stage": None,
+                "activity_summary": None,
+                "activity_detail": None,
+                "agents_count": None,
+                "step_started_at": None,
+                "tests_passed": None,
+                "tests_total": None,
+                "build_round": None,
+                "max_rounds": None,
+                "last_event_at": serialized_events[-1]["at"] if serialized_events else None,
+            }
+
+        try:
+            spec_dump = _scrub_value(spec.model_dump(mode="json"), self.secrets_to_redact)
+        except Exception:  # noqa: BLE001
+            spec_dump = {}
+        try:
+            plan_dump = (
+                _scrub_value(plan.model_dump(mode="json"), self.secrets_to_redact)
+                if plan is not None
+                else None
+            )
+        except Exception:  # noqa: BLE001
+            plan_dump = None
+
         result_payload = {
             "project_id": project_id,
             "status": summary,
@@ -852,10 +1061,8 @@ class DashboardController:
             "build_round": summary["build_round"],
             "max_rounds": summary["max_rounds"],
             "last_event_at": summary["last_event_at"],
-            "spec": _scrub_value(spec.model_dump(mode="json"), self.secrets_to_redact),
-            "plan": _scrub_value(plan.model_dump(mode="json"), self.secrets_to_redact)
-            if plan is not None
-            else None,
+            "spec": spec_dump,
+            "plan": plan_dump,
             "events": serialized_events,
         }
         import time as _time
@@ -1949,6 +2156,138 @@ class DashboardController:
             or getattr(self.template_scaffold, "workspace_manager", None)
         )
 
+    def _has_existing_build(self, project_id: str, events: Sequence[Event]) -> bool:
+        ws_mgr = self._resolve_workspace_manager()
+        if ws_mgr is not None:
+            try:
+                ws_dir = ws_mgr.get_workspace_dir(project_id)
+                if ws_dir.exists() and ws_dir.is_dir():
+                    for item in ws_dir.rglob("*"):
+                        if not item.is_file():
+                            continue
+                        rel_parts = item.relative_to(ws_dir).parts
+                        if any(
+                            p in (".git", "tests", "__pycache__", ".pytest_cache", ".worktrees")
+                            or p.startswith(("af_wt_", ".liwi-wt-"))
+                            for p in rel_parts
+                        ):
+                            continue
+                        if item.name in ("favicon.svg", "manifest.json", "pytest.ini", ".gitignore"):
+                            continue
+                        if item.stat().st_size > 0:
+                            return True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("_has_existing_build skipped: %s", exc)
+        return any(
+            ev.type in (EventType.PROJECT_DELIVERED, EventType.CI_ROUND_COMPLETED)
+            for ev in events
+        )
+
+    def resume_project(
+        self,
+        project_id: str,
+        *,
+        clean_workspace: bool = False,
+    ) -> dict[str, Any]:
+        """Resume an interrupted project, pruning orphan worktrees and preserving stage 4/5 when a build exists."""
+        validate_project_id(project_id)
+        events = self.orchestrator.store.get_events(project_id)
+        if not events:
+            raise ProjectNotFoundError(f"Project '{project_id}' not found")
+
+        ws_mgr = self._resolve_workspace_manager()
+        ws_dir = ws_mgr.get_workspace_dir(project_id) if ws_mgr is not None else None
+        prune_orphan_worktrees(ws_dir)
+
+        status = self.orchestrator.get_status(project_id)
+        has_build = self._has_existing_build(project_id, events)
+
+        if status.state == ProjectState.DELIVERED:
+            return {
+                "ok": True,
+                "project_id": project_id,
+                "stage": 5,
+                "has_existing_build": has_build,
+                "status": self._serialize_summary(
+                    project_id,
+                    status,
+                    events,
+                    has_plan=(self.orchestrator.get_plan(project_id) is not None),
+                ),
+                "background_started": False,
+            }
+
+        has_prior_change_or_build = has_build and any(
+            ev.type in (EventType.PROJECT_DELIVERED, EventType.APPROVAL_RECORDED)
+            or (
+                ev.type == EventType.STATE_TRANSITIONED
+                and str((ev.payload or {}).get("to") or "")
+                in ("BUILDING", "VERIFYING", "DELIVERED", "CHANGE_REQUEST")
+            )
+            for ev in events
+        )
+        if has_prior_change_or_build and status.state in RETRYABLE_SOURCE_STATES:
+            with self._lock:
+                self._reconcile_running_state(project_id)
+                if project_id in self._active_projects:
+                    raise ProjectConflictError(
+                        f"Project '{project_id}' already has an active background operation"
+                    )
+                validate_transition(status.state, ProjectState.BUILDING, allow_retry=True)
+                self.orchestrator.circuit_breaker.reset(project_id, ProjectState.BUILDING)
+                self.orchestrator.circuit_breaker.reset(project_id, ProjectState.VERIFYING)
+                self.orchestrator.store.append(
+                    create_event(
+                        project_id=project_id,
+                        event_type=EventType.PROJECT_RETRIED,
+                        payload={
+                            "from": status.state.value,
+                            "to": ProjectState.BUILDING.value,
+                            "failed_from": status.state.value,
+                            "workspace_cleaned": False,
+                        },
+                        at=self.orchestrator._now(),
+                    )
+                )
+                self._invalidate_projects_cache(project_id)
+                updated = self.orchestrator.get_status(project_id)
+                background_started = False
+                if self.build_worker is not None:
+                    def _run_resume_build() -> None:
+                        try:
+                            self.build_worker.enqueue_approved_project(project_id)
+                            self.build_worker.run_job(project_id)
+                        finally:
+                            self._invalidate_projects_cache(project_id)
+
+                    background_started = self._start_background(
+                        project_id,
+                        _run_resume_build,
+                        op_type="build",
+                        activity_summary="Reanudando construcción y pruebas...",
+                        stage="BUILDING",
+                        agents_count=1,
+                    )
+            return {
+                "ok": True,
+                "project_id": project_id,
+                "stage": _stage_number_for_state(updated.state),
+                "has_existing_build": has_build,
+                "status": self._serialize_summary(
+                    project_id,
+                    updated,
+                    self.orchestrator.store.get_events(project_id),
+                    has_plan=(self.orchestrator.get_plan(project_id) is not None),
+                ),
+                "background_started": background_started,
+            }
+
+        res = self.retry_project(project_id, clean_workspace=clean_workspace)
+        cur_st = self.orchestrator.get_status(project_id)
+        res["stage"] = _stage_number_for_state(cur_st.state)
+        res["has_existing_build"] = has_build
+        return res
+
     def retry_project(
         self,
         project_id: str,
@@ -1957,6 +2296,9 @@ class DashboardController:
     ) -> dict[str, Any]:
         """Retry a FAILED or paused project (conserving workspace unless clean_workspace=True) and resume if applicable."""
         validate_project_id(project_id)
+        _ws_mgr = self._resolve_workspace_manager()
+        if _ws_mgr is not None:
+            prune_orphan_worktrees(_ws_mgr.get_workspace_dir(project_id))
         events = self.orchestrator.store.get_events(project_id)
         if not events:
             raise ProjectNotFoundError(f"Project '{project_id}' not found")
@@ -16774,8 +17116,27 @@ def _is_factory_scoped_process(
     if low_name in _EXCLUDED_SYSTEM_PROCESS_NAMES:
         return False
     low_cmd = (cmdline or "").lower()
-    if "agent_factory.supervisor" in low_cmd or "-m agent_factory" in low_cmd:
+    if (
+        "agent_factory.supervisor" in low_cmd
+        or "-m agent_factory" in low_cmd
+        or "agent_factory.dashboard" in low_cmd
+    ):
         return False
+    if low_name in {"agy.exe", "agy"} or "agy.exe" in low_cmd:
+        ide_markers = (
+            "--type=",
+            "--vscode-",
+            "--ms-enable-electron-run-as-node",
+            "--user-data-dir",
+            "--folder-uri",
+            "--extension-host",
+            "--crash-reporter",
+        )
+        if any(m in low_cmd for m in ide_markers):
+            return False
+        subagent_markers = ("--headless", "--prompt", " -p ", " chat ", " agent ", "--model")
+        if ppid != self_pid and not any(m in low_cmd for m in subagent_markers):
+            return False
     if ppid == self_pid:
         return True
     if repo_marker and repo_marker in low_cmd:
@@ -17258,7 +17619,21 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
             return sol_id
         return None
 
+    def _run_api_guarded(self, handler: Callable[[], None]) -> None:
+        try:
+            handler()
+        except Exception as exc:
+            clean_err = redact_secrets(
+                str(exc) or exc.__class__.__name__,
+                extra_secrets=self.server.controller.secrets_to_redact,
+            )
+            logger.exception("Unhandled HTTP error in %s %s: %s", self.command, self.path, clean_err)
+            self._send_json(500, {"ok": False, "error": clean_err})
+
     def do_GET(self) -> None:
+        self._run_api_guarded(self._dispatch_GET)
+
+    def _dispatch_GET(self) -> None:
         parsed_url = urllib.parse.urlsplit(self.path)
         path = parsed_url.path
         ctrl = self.server.controller
@@ -17445,6 +17820,9 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": "Endpoint not found"})
 
     def do_POST(self) -> None:
+        self._run_api_guarded(self._dispatch_POST)
+
+    def _dispatch_POST(self) -> None:
         path = urllib.parse.urlsplit(self.path).path
         ctrl = self.server.controller
 
@@ -17941,6 +18319,9 @@ class _DashboardRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, result)
 
     def do_DELETE(self) -> None:
+        self._run_api_guarded(self._dispatch_DELETE)
+
+    def _dispatch_DELETE(self) -> None:
         self._drain_body()
         ctrl = self.server.controller
 
@@ -18043,6 +18424,14 @@ def start_dashboard_server(
                 db_path = controller._resolve_idea_db_path()
                 raw_root = getattr(controller._self_improver, "repo_root", None)
                 repo_root = Path(raw_root).resolve() if raw_root is not None else Path.cwd()
+                prune_orphan_worktrees(None, repo_root=repo_root)
+                _ws_mgr = controller._resolve_workspace_manager()
+                if _ws_mgr is not None:
+                    for _pid in controller.orchestrator.store.list_project_ids():
+                        try:
+                            prune_orphan_worktrees(_ws_mgr.get_workspace_dir(_pid))
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("startup prune_orphan_worktrees skipped: %s", exc)
                 try:
                     staging_mgr = controller._get_staging_manager()
                 except Exception:  # noqa: BLE001
