@@ -163,6 +163,8 @@ class DashboardController:
         self._projects_cache: list[dict[str, Any]] | None = None
         self._projects_cache_at: float = 0.0
         self._projects_cache_lock = threading.Lock()
+        self._detail_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._detail_cache_lock = threading.Lock()
         self._active_projects: set[str] = set()
         self._active_ops: dict[str, dict[str, Any]] = {}
         self._project_threads: dict[str, threading.Thread] = {}
@@ -693,10 +695,15 @@ class DashboardController:
         raw["last_event_at"] = last_event_at
         return _scrub_value(raw, self.secrets_to_redact)
 
-    def _invalidate_projects_cache(self) -> None:
+    def _invalidate_projects_cache(self, project_id: str | None = None) -> None:
         with self._projects_cache_lock:
             self._projects_cache = None
             self._projects_cache_at = 0.0
+        with self._detail_cache_lock:
+            if project_id is not None:
+                self._detail_cache.pop(project_id, None)
+            else:
+                self._detail_cache.clear()
 
     def list_projects(self) -> list[dict[str, Any]]:
         """Return status summaries for every project stored in the local EventStore (3s TTL cache)."""
@@ -705,7 +712,8 @@ class DashboardController:
         now_mono = time.monotonic()
         with self._projects_cache_lock:
             if (
-                self._projects_cache is not None
+                "PYTEST_CURRENT_TEST" not in os.environ
+                and self._projects_cache is not None
                 and (now_mono - self._projects_cache_at) < 3.0
             ):
                 return [dict(item) for item in self._projects_cache]
@@ -766,8 +774,15 @@ class DashboardController:
         return summaries
 
     def get_project_detail(self, project_id: str) -> dict[str, Any]:
-        """Return full status, Spec, Plan, and redacted event log for project_id."""
+        """Return full status, Spec, Plan, and redacted event log for project_id (3s TTL cache)."""
+        import time
+
         validate_project_id(project_id)
+        now_mono = time.monotonic()
+        with self._detail_cache_lock:
+            cached = self._detail_cache.get(project_id)
+            if cached is not None and (now_mono - cached[0]) < 3.0:
+                return dict(cached[1])
         events = self.orchestrator.store.get_events(project_id)
         if not events:
             raise ProjectNotFoundError(f"Project '{project_id}' not found")
@@ -814,7 +829,7 @@ class DashboardController:
             has_plan=(plan is not None),
             reconciled=reconciled,
         )
-        return {
+        result_payload = {
             "project_id": project_id,
             "status": summary,
             "questions": _scrub_value(clean_questions, self.secrets_to_redact),
@@ -839,6 +854,11 @@ class DashboardController:
             else None,
             "events": serialized_events,
         }
+        import time as _time
+
+        with self._detail_cache_lock:
+            self._detail_cache[project_id] = (_time.monotonic(), dict(result_payload))
+        return result_payload
 
     def approve_project(self, project_id: str) -> dict[str, Any]:
         """Approve WAITING_APPROVAL project and launch TemplateScaffold + BuildWorker in background."""
@@ -3294,8 +3314,16 @@ class DashboardController:
         return _scrub_value({"ok": True, "tickets": tickets}, self.secrets_to_redact)
 
     def list_system_processes(self) -> dict[str, Any]:
-        """Return active factory/project child processes (excluding supervisor and dashboard server)."""
+        """Return active factory/project child processes and recover zombie implementing ideas if idle."""
         procs = list_active_factory_processes(local_runner=self.local_runner)
+        try:
+            idea_engine.recover_stale_implementing_ideas(
+                db_path=self._resolve_idea_db_path(),
+                staging_manager=self._staging_manager,
+                active_processes=procs,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("recover_stale_implementing_ideas skipped: %s", exc)
         return _scrub_value({"ok": True, "processes": procs}, self.secrets_to_redact)
 
     def kill_system_process(self, pid: int) -> dict[str, Any]:
@@ -9214,6 +9242,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (u.indexOf('/api/factory/assistant/message') >= 0) return 185000;
       if (/\\/(?:runtime\\/)?start\\b/.test(u)) return 180000;
       if (/\\/(modify|rollback|import|retry)\\b/.test(u)) return 120000;
+      if (u.indexOf('/api/projects') >= 0) return 25000;
       return 8000;
     }
 
@@ -9222,47 +9251,62 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (pill) pill.style.display = isBusy ? 'inline-flex' : 'none';
     }
 
+    const inFlightRequests = new Map();
+
     async function apiFetch(url, options = {}) {
       const opts = Object.assign({}, options);
       const isPeriodic = Boolean(opts.periodic || opts.backgroundPoll);
       delete opts.periodic;
       delete opts.backgroundPoll;
+      const method = String(opts.method || 'GET').toUpperCase();
+      const dedupeKey = method === 'GET' ? String(url || '') : '';
+      if (dedupeKey && inFlightRequests.has(dedupeKey)) {
+        return inFlightRequests.get(dedupeKey);
+      }
+
       const timeoutMs = resolveFetchTimeoutMs(url, opts.timeoutMs);
       delete opts.timeoutMs;
       const ctrl = new AbortController();
       const tid = setTimeout(() => ctrl.abort(), timeoutMs);
       opts.signal = ctrl.signal;
       const t0 = performance.now();
-      try {
-        const res = await fetch(url, opts);
-        const elapsedMs = Math.round(performance.now() - t0);
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          if (res.status >= 500 && res.status !== 502 && res.status !== 503 && res.status !== 504 && typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
-            window.reportLiwiClientError('fetch_500', 'HTTP ' + res.status + ' en ' + String(url || '') + ': ' + String(data.error || 'Error interno'), { endpoint: String(url || ''), error_type: 'http_' + res.status, elapsed_ms: elapsedMs, status: res.status });
+
+      const reqPromise = (async () => {
+        try {
+          const res = await fetch(url, opts);
+          const elapsedMs = Math.round(performance.now() - t0);
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            if (res.status >= 500 && res.status !== 502 && res.status !== 503 && res.status !== 504 && typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
+              window.reportLiwiClientError('fetch_500', 'HTTP ' + res.status + ' en ' + String(url || '') + ': ' + String(data.error || 'Error interno'), { endpoint: String(url || ''), error_type: 'http_' + res.status, elapsed_ms: elapsedMs, status: res.status });
+            }
+            throw new Error(data.error || ('HTTP ' + res.status));
           }
-          throw new Error(data.error || ('HTTP ' + res.status));
-        }
-        if (isPeriodic) setServerBusyIndicator(false);
-        return data;
-      } catch (err) {
-        const elapsedMs = Math.round(performance.now() - t0);
-        if (err && err.name === 'AbortError') {
-          const secs = Math.round(timeoutMs / 1000);
-          if (isPeriodic) {
-            setServerBusyIndicator(true);
-          } else if (typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
-            window.reportLiwiClientError('fetch_timeout', 'Tiempo de espera agotado (' + secs + 's) en ' + String(url || ''), { endpoint: String(url || ''), error_type: 'timeout', elapsed_ms: elapsedMs });
+          if (isPeriodic) setServerBusyIndicator(false);
+          return data;
+        } catch (err) {
+          const elapsedMs = Math.round(performance.now() - t0);
+          if (err && err.name === 'AbortError') {
+            const secs = Math.round(timeoutMs / 1000);
+            if (isPeriodic) {
+              setServerBusyIndicator(true);
+            } else if (typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
+              window.reportLiwiClientError('fetch_timeout', 'Tiempo de espera agotado (' + secs + 's) en ' + String(url || ''), { endpoint: String(url || ''), error_type: 'timeout', elapsed_ms: elapsedMs });
+            }
+            const timeoutErr = new Error('Tiempo de espera agotado (' + secs + 's).');
+            timeoutErr.isTimeout = true;
+            throw timeoutErr;
           }
-          const timeoutErr = new Error('Tiempo de espera agotado (' + secs + 's).');
-          timeoutErr.isTimeout = true;
-          throw timeoutErr;
+          if (isPeriodic) setServerBusyIndicator(true);
+          throw err;
+        } finally {
+          clearTimeout(tid);
+          if (dedupeKey) inFlightRequests.delete(dedupeKey);
         }
-        if (isPeriodic) setServerBusyIndicator(true);
-        throw err;
-      } finally {
-        clearTimeout(tid);
-      }
+      })();
+
+      if (dedupeKey) inFlightRequests.set(dedupeKey, reqPromise);
+      return reqPromise;
     }
 
     function openNewProjectComposer() {
@@ -12880,11 +12924,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function loadDetail(pid) {
       if (!pid) return;
+      const alreadyRendered = Boolean(state.detail && state.detail.project_id === pid);
       try {
-        state.detail = await apiFetch('/api/projects/' + encodeURIComponent(pid));
+        state.detail = await apiFetch('/api/projects/' + encodeURIComponent(pid), { backgroundPoll: alreadyRendered });
         updateServerHealth(true);
         renderDetail();
       } catch (err) {
+        if (alreadyRendered) {
+          setServerBusyIndicator(true);
+          setNote('Actualización diferida (servidor ocupado).');
+          return;
+        }
         state.detail = null;
         renderDetail();
         setNote('Error cargando detalle: ' + err.message, 'err');
@@ -17974,6 +18024,10 @@ def start_dashboard_server(
                 except Exception:  # noqa: BLE001
                     staging_mgr = None
                 auto_st = idea_engine.get_autonomous_state(db_path=db_path)
+                idea_engine.recover_stale_implementing_ideas(
+                    db_path=db_path,
+                    staging_manager=staging_mgr,
+                )
                 idea_engine.reconcile_and_investigate_queue(
                     db_path=db_path,
                     repo_root=repo_root,

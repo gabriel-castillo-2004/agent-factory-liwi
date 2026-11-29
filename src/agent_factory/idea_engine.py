@@ -4944,6 +4944,96 @@ def deduplicate_project_ideas(
             conn.close()
 
 
+def recover_stale_implementing_ideas(
+    *,
+    db_path: Path | str | None = None,
+    staging_manager: Any | None = None,
+    active_processes: Sequence[Mapping[str, Any]] | None = None,
+    now: datetime | Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """Recover zombie 'implementing' ideas in improvement_ideas & project_ideas when no worker/subprocess is active."""
+    if staging_manager is not None:
+        try:
+            if hasattr(staging_manager, "_is_building") and bool(staging_manager._is_building):
+                return {"ok": True, "skipped": "staging_building", "recovered_factory_ids": [], "recovered_project_ids": []}
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("staging_manager check skipped: %s", exc)
+
+    if active_processes:
+        for proc in active_processes:
+            role = str(proc.get("role") or "").lower()
+            name = str(proc.get("name") or "").lower()
+            if any(tok in role or tok in name for tok in ("pytest", "agente", "agy", "staging")):
+                return {"ok": True, "skipped": "active_subprocess", "recovered_factory_ids": [], "recovered_project_ids": []}
+
+    ref_now = _normalize_utc_now(now)
+    now_iso = ref_now.isoformat()
+    reason = "Recuperada tras reinicio del servidor"
+    recovered_factory_ids: list[int] = []
+    recovered_project_ids: list[int] = []
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_connection(db_path)
+        f_rows = conn.execute(
+            "SELECT id, queued_at FROM improvement_ideas WHERE status = 'implementando' ORDER BY id ASC;"
+        ).fetchall()
+        for row in f_rows:
+            fid = int(row["id"])
+            target_st = "encolada" if row["queued_at"] else "nueva"
+            conn.execute(
+                """
+                UPDATE improvement_ideas
+                SET status = ?,
+                    started_at = NULL,
+                    last_heartbeat_at = NULL,
+                    current_step = '',
+                    last_error_reason = ?
+                WHERE id = ?;
+                """,
+                (target_st, reason, fid),
+            )
+            conn.execute(
+                """
+                INSERT INTO idea_execution_state (
+                    idea_id, started_at, last_heartbeat_at, current_step,
+                    retry_count, failure_reason, updated_at
+                ) VALUES (?, NULL, NULL, '', 0, ?, ?)
+                ON CONFLICT(idea_id) DO UPDATE SET
+                    started_at = NULL,
+                    last_heartbeat_at = NULL,
+                    current_step = '',
+                    failure_reason = excluded.failure_reason,
+                    updated_at = excluded.updated_at;
+                """,
+                (fid, reason, now_iso),
+            )
+            recovered_factory_ids.append(fid)
+
+        p_rows = conn.execute(
+            "SELECT id FROM project_ideas WHERE status = 'implementando' ORDER BY id ASC;"
+        ).fetchall()
+        for row in p_rows:
+            pid = int(row["id"])
+            conn.execute(
+                "UPDATE project_ideas SET status = 'nueva' WHERE id = ?;",
+                (pid,),
+            )
+            recovered_project_ids.append(pid)
+
+        if recovered_factory_ids or recovered_project_ids:
+            conn.commit()
+    finally:
+        if conn is not None:
+            conn.close()
+
+    return {
+        "ok": True,
+        "recovered_factory_ids": recovered_factory_ids,
+        "recovered_project_ids": recovered_project_ids,
+    }
+
+
 def list_project_ideas(
     project_slug: str,
     *,

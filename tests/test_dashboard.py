@@ -9521,5 +9521,89 @@ def test_process_filter_excludes_windows_apps_and_project_ideas_deduplicate(
         store.close()
 
 
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_project_detail_cache_and_recover_stale_implementing_ideas(tmp_path: Path) -> None:
+    from agent_factory import idea_engine
+    from agent_factory.dashboard import DASHBOARD_HTML, start_dashboard_server
+    from agent_factory.orchestrator import Orchestrator
+
+    assert "inFlightRequests" in DASHBOARD_HTML
+    assert "Actualización diferida" in DASHBOARD_HTML
+    assert "return 25000;" in DASHBOARD_HTML
+
+    store = SqliteEventStore(str(tmp_path / "factory.db"))
+    orch = Orchestrator(store=store, llm=FakeLLM())
+    telemetry_db = tmp_path / "telemetry.db"
+    created = idea_engine.save_ideas(
+        [
+            {
+                "title": "Zombi en Fábrica",
+                "category": "Estabilidad",
+                "impact": "Alto",
+                "simple_description": "Debe recuperarse tras reinicio.",
+                "technical_prompt": "Recuperar.",
+                "source": "manual",
+            }
+        ],
+        db_path=telemetry_db,
+    )
+    fid = int(created[0]["id"])
+    idea_engine.start_idea_execution(fid, current_step="Editando", db_path=telemetry_db)
+
+    idea_engine.save_project_ideas(
+        "proj-zombi",
+        [
+            {
+                "title": "Zombi en Proyecto",
+                "category": "UX",
+                "impact": "Medio",
+                "simple_description": "Debe volver a nueva.",
+                "change_prompt": "Recuperar.",
+            }
+        ],
+        db_path=telemetry_db,
+    )
+    p_list = idea_engine.list_project_ideas("proj-zombi", db_path=telemetry_db)
+    pid_idea = int(p_list[0]["id"])
+    idea_engine.update_project_idea_status(pid_idea, "implementando", db_path=telemetry_db)
+
+    rec = idea_engine.recover_stale_implementing_ideas(db_path=telemetry_db)
+    assert fid in rec["recovered_factory_ids"]
+    assert pid_idea in rec["recovered_project_ids"]
+    after_f = idea_engine.get_idea(fid, db_path=telemetry_db)
+    assert after_f is not None and after_f["status"] == "nueva"
+    assert after_f["last_error_reason"] == "Recuperada tras reinicio del servidor"
+
+    # Verify get_project_detail 3s TTL cache
+    created_proj = orch.create_project("proj-cache", "App Notas", "Construye una app de notas")
+    proj_id = created_proj.project_id
+    server, thread, _base_url = start_dashboard_server(orchestrator=orch, port=0)
+    try:
+        call_count = 0
+        orig_get_events = orch.store.get_events
+
+        def _counting_get_events(pid: str):
+            nonlocal call_count
+            call_count += 1
+            return orig_get_events(pid)
+
+        orch.store.get_events = _counting_get_events  # type: ignore[method-assign]
+        d1 = server.controller.get_project_detail(proj_id)
+        after_d1_calls = call_count
+        d2 = server.controller.get_project_detail(proj_id)
+        assert d1["project_id"] == proj_id
+        assert d2["project_id"] == proj_id
+        assert after_d1_calls > 0
+        assert call_count == after_d1_calls
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.controller.wait_for_idle(timeout=5.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
+        store.close()
+
+
 
 
