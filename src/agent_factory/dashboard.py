@@ -114,7 +114,7 @@ def _resolve_human_project_name(
             return first_line[:72].rstrip() + ("..." if len(first_line) > 72 else "")
     for ev in reversed(events):
         pl = ev.payload if isinstance(ev.payload, Mapping) else {}
-        for key in ("name", "title", "objective", "prompt"):
+        for key in ("display_name", "title", "name", "objective", "prompt"):
             val = str(pl.get(key) or "").strip()
             if val and val != project_id:
                 first_line = val.splitlines()[0].strip()
@@ -803,7 +803,7 @@ class DashboardController:
         raw["has_existing_build"] = has_existing_build
         raw["name"] = _resolve_human_project_name(
             project_id,
-            raw.get("name"),
+            raw.get("display_name") or raw.get("title") or raw.get("name"),
             objective=raw.get("objective"),
             events=events,
         )
@@ -888,7 +888,7 @@ class DashboardController:
                 summaries.append(
                     {
                         "project_id": pid,
-                        "name": _resolve_human_project_name(pid, None),
+                        "name": _resolve_human_project_name(pid, None, events=self.orchestrator.store.get_events(pid)),
                         "objective": "",
                         "state": "ERROR",
                         "phase": "ERROR",
@@ -2238,7 +2238,7 @@ class DashboardController:
             )
             for ev in events
         )
-        if has_prior_change_or_build and status.state in RETRYABLE_SOURCE_STATES:
+        if has_prior_change_or_build and status.state in (RETRYABLE_SOURCE_STATES | {ProjectState.WAITING_APPROVAL}):
             with self._lock:
                 self._reconcile_running_state(project_id)
                 if project_id in self._active_projects:
@@ -2329,12 +2329,8 @@ class DashboardController:
             cur_retry_status = self.orchestrator.get_status(project_id)
             if (
                 not clean_workspace
-                and cur_retry_status.state in RETRYABLE_SOURCE_STATES
+                and cur_retry_status.state in (RETRYABLE_SOURCE_STATES | {ProjectState.WAITING_APPROVAL})
                 and self._has_existing_build(project_id, events)
-                and any(
-                    ev.type in (EventType.PROJECT_DELIVERED, EventType.APPROVAL_RECORDED)
-                    for ev in events
-                )
             ):
                 _path = reconcile_state(
                     cur_retry_status.state,

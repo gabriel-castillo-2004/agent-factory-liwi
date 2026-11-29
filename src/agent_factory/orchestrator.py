@@ -43,7 +43,12 @@ from agent_factory.domain.models import (
     validate_project_id,
 )
 from agent_factory.domain.progress import project_status_from_events
-from agent_factory.domain.states import IllegalTransition, ProjectState, validate_transition
+from agent_factory.domain.states import (
+    IllegalTransition,
+    ProjectState,
+    reconcile_state,
+    validate_transition,
+)
 from agent_factory.inbox import Inbox
 from agent_factory.ports.clock import Clock
 from agent_factory.ports.llm import LLM, LLMError
@@ -2458,10 +2463,23 @@ class Orchestrator:
         events = self.store.get_events(project_id)
         if not events:
             raise ValueError(f"Project '{project_id}' does not exist")
-        status = self.get_status(project_id)
-        ws_dir = self._resolve_project_workspace_dir(
-            project_id, status=status, workspace_manager=workspace_manager
-        )
+        try:
+            status = self.get_status(project_id, notify_publisher=False, notify_notifier=False)
+            ws_dir = self._resolve_project_workspace_dir(
+                project_id, status=status, workspace_manager=workspace_manager
+            )
+        except (IllegalTransition, ValueError):
+            ws_dir = self._resolve_project_workspace_dir(
+                project_id, status=None, workspace_manager=workspace_manager
+            )
+            if ws_dir is None:
+                for ev in reversed(events):
+                    raw_ext = (ev.payload or {}).get("external_workspace_path")
+                    if raw_ext:
+                        cand = Path(str(raw_ext).strip())
+                        if cand.exists() and cand.is_dir():
+                            ws_dir = cand
+                            break
         if ws_dir is None:
             return []
         return list_workspace_files(ws_dir)
@@ -4075,7 +4093,7 @@ class Orchestrator:
                 self.circuit_breaker.reset(project_id, ProjectState.BUILDING)
                 self.circuit_breaker.reset(project_id, ProjectState.VERIFYING)
 
-            validate_transition(current_status.state, target_state, allow_retry=True)
+            reconcile_state(current_status.state, target_state, allow_retry=True)
 
             workspace_cleaned = False
             effective_ws_mgr = (

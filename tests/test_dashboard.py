@@ -9845,3 +9845,98 @@ def test_get_project_files_in_waiting_approval_with_build_is_readonly_200(
 
 
 
+
+
+def test_retry_waiting_approval_with_build_transitions_via_reconcile_state(
+    tmp_path: Path,
+) -> None:
+    store = SqliteEventStore(db_path=tmp_path / "retry_wait.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "workspaces")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "proj-retry-wait"
+    orch.create_project(pid, "Descargador de Música YouTube", "Descarga audio")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    now = datetime(2026, 11, 29, 13, 30, tzinfo=UTC)
+    for frm, to in (
+        (ProjectState.INTERVIEW, ProjectState.DEBATE),
+        (ProjectState.DEBATE, ProjectState.MEDIATION),
+    ):
+        store.append(
+            create_event(
+                pid,
+                EventType.STATE_TRANSITIONED,
+                {"from": frm.value, "to": to.value},
+                at=now,
+            )
+        )
+    store.append(
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": ProjectState.WAITING_APPROVAL.value, "plan_hash": "h123"},
+            at=now,
+        )
+    )
+
+    ctrl = DashboardController(orchestrator=orch, workspace_manager=ws_mgr)
+    res = ctrl.retry_project(pid)
+    assert res["ok"] is True
+    assert res["status"]["state"] == "BUILDING"
+    assert res["status"]["name"] == "Descargador de Música YouTube"
+    store.close()
+
+
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_files_no_transition_on_waiting_approval_with_build(tmp_path: Path) -> None:
+    store = SqliteEventStore(db_path=tmp_path / "files_no_trans.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "workspaces")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "proj-files-wait"
+    orch.create_project(pid, "Descargador de Música YouTube", "Descarga audio")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "src").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "src" / "downloader.py").write_text("def run(): pass\n", encoding="utf-8")
+
+    now = datetime(2026, 11, 29, 13, 30, tzinfo=UTC)
+    for frm, to in (
+        (ProjectState.INTERVIEW, ProjectState.DEBATE),
+        (ProjectState.DEBATE, ProjectState.MEDIATION),
+    ):
+        store.append(
+            create_event(
+                pid,
+                EventType.STATE_TRANSITIONED,
+                {"from": frm.value, "to": to.value},
+                at=now,
+            )
+        )
+    store.append(
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": ProjectState.WAITING_APPROVAL.value, "plan_hash": "h456"},
+            at=now,
+        )
+    )
+    before_count = len(store.get_events(pid))
+
+    server, thread, base_url = start_dashboard_server(
+        orchestrator=orch,
+        workspace_manager=ws_mgr,
+        port=0,
+    )
+    try:
+        code, body = _http_json(f"{base_url}/api/projects/{pid}/files")
+        assert code == 200
+        assert "src/downloader.py" in body["files"]
+        assert len(store.get_events(pid)) == before_count
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.controller.wait_for_idle(timeout=5.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
+        store.close()
