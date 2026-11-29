@@ -4846,6 +4846,104 @@ def _row_to_project_idea(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def deduplicate_project_ideas(
+    project_slug: str,
+    workspace_dir: Path | str | None = None,
+    *,
+    db_path: Path | str | None = None,
+) -> int:
+    """Mark duplicate or already-implemented pending project_ideas as 'descartada'."""
+    clean_slug = _validate_project_slug(project_slug)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_connection(db_path)
+        rows = conn.execute(
+            "SELECT id, title, simple_description, change_prompt, status "
+            "FROM project_ideas WHERE project_slug = ? AND status = 'nueva' "
+            "ORDER BY id DESC;",
+            (clean_slug,),
+        ).fetchall()
+        if not rows:
+            return 0
+
+        ws_corpus = ""
+        if workspace_dir is not None:
+            ws_path = Path(workspace_dir)
+            if ws_path.is_dir():
+                parts: list[str] = []
+                for ext in ("*.py", "*.js", "*.html", "*.css", "*.ts"):
+                    for fpath in ws_path.rglob(ext):
+                        if any(
+                            skip in fpath.parts
+                            for skip in (".git", "node_modules", ".venv", "__pycache__")
+                        ):
+                            continue
+                        try:
+                            parts.append(fpath.read_text(encoding="utf-8", errors="ignore"))
+                        except OSError:
+                            continue
+                ws_corpus = "\n".join(parts)
+
+        seen_token_sets: list[set[str]] = []
+        to_dismiss: list[int] = []
+
+        for row in rows:
+            iid = int(row["id"])
+            title = str(row["title"] or "")
+            desc = str(row["simple_description"] or "")
+            prompt = str(row["change_prompt"] or "")
+            tokens = {
+                tok
+                for tok in re.sub(r"[^a-z0-9]+", " ", title.lower()).split()
+                if len(tok) >= 3
+            }
+
+            is_dup = False
+            if tokens:
+                for prev in seen_token_sets:
+                    union_len = len(tokens | prev)
+                    if union_len > 0 and (len(tokens & prev) / union_len) >= 0.75:
+                        is_dup = True
+                        break
+            if is_dup:
+                to_dismiss.append(iid)
+                continue
+
+            if ws_corpus:
+                combined = f"{title}\n{desc}\n{prompt}"
+                cands: list[str] = []
+                for ep in re.findall(r"/api/[a-zA-Z0-9_/-]+", combined):
+                    ep_c = ep.rstrip("/.,;:")
+                    if len(ep_c) >= 6 and ep_c not in cands:
+                        cands.append(ep_c)
+                for bt in re.findall(r"`([a-zA-Z_][a-zA-Z0-9_./-]{3,60})`", combined):
+                    if bt not in cands:
+                        cands.append(bt)
+                for sym in re.findall(r"\b([a-z]+_[a-z0-9_]{3,})\b", combined):
+                    if sym not in cands:
+                        cands.append(sym)
+                if cands:
+                    matched = [c for c in cands[:12] if c in ws_corpus]
+                    if matched and (len(matched) >= 2 or (len(cands) == 1 and len(matched) == 1)):
+                        to_dismiss.append(iid)
+                        continue
+
+            if tokens:
+                seen_token_sets.append(tokens)
+
+        if to_dismiss:
+            placeholders = ",".join("?" for _ in to_dismiss)
+            conn.execute(
+                f"UPDATE project_ideas SET status = 'descartada' WHERE id IN ({placeholders});",
+                tuple(to_dismiss),
+            )
+            conn.commit()
+        return len(to_dismiss)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def list_project_ideas(
     project_slug: str,
     *,

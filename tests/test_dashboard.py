@@ -9438,5 +9438,88 @@ def test_telemetry_client_error_processes_and_restart_endpoints(
         store.close()
 
 
+@pytest.mark.enable_socket
+@pytest.mark.allow_hosts(["127.0.0.1"])
+def test_process_filter_excludes_windows_apps_and_project_ideas_deduplicate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from agent_factory import dashboard as dash_mod
+    from agent_factory import idea_engine
+    from agent_factory.dashboard import (
+        DASHBOARD_HTML,
+        list_active_factory_processes,
+        start_dashboard_server,
+    )
+    from agent_factory.orchestrator import Orchestrator
+
+    assert "⏳ Analizando proyecto..." in DASHBOARD_HTML
+    assert "timeoutMs: 45000" in DASHBOARD_HTML
+
+    class _FakeProc:
+        def __init__(self, info: dict) -> None:
+            self.info = info
+
+    fake_psutil = types.SimpleNamespace(
+        process_iter=lambda _attrs: [
+            _FakeProc({"pid": 1001, "ppid": 1, "name": "Code.exe", "cmdline": ["Code.exe"], "create_time": 1.0, "memory_info": None}),
+            _FakeProc({"pid": 1002, "ppid": 1, "name": "msedge.exe", "cmdline": ["msedge.exe"], "create_time": 1.0, "memory_info": None}),
+            _FakeProc({"pid": 1003, "ppid": os.getpid(), "name": "pytest.exe", "cmdline": ["pytest", "-q"], "create_time": 1.0, "memory_info": None}),
+        ]
+    )
+    monkeypatch.setitem(sys.modules, "psutil", fake_psutil)
+    procs = list_active_factory_processes()
+    pids = [p["pid"] for p in procs]
+    assert 1001 not in pids
+    assert 1002 not in pids
+    assert 1003 in pids
+    assert procs[0]["elapsed_seconds"] > 0
+
+    # Verify GET /api/projects/<id>/ideas deduplicates pending duplicates
+    store = SqliteEventStore(str(tmp_path / "factory.db"))
+    orch = Orchestrator(store=store, llm=FakeLLM())
+    telemetry_db = tmp_path / "telemetry.db"
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    idea_engine.save_project_ideas(
+        "proj-alpha",
+        [
+            {
+                "title": "Añadir botón de exportar CSV",
+                "category": "UX",
+                "impact": "Medio",
+                "simple_description": "Permite exportar datos.",
+                "change_prompt": "Agrega botón CSV.",
+            },
+            {
+                "title": "Añadir botón de exportar CSV",
+                "category": "UX",
+                "impact": "Medio",
+                "simple_description": "Permite exportar datos.",
+                "change_prompt": "Agrega botón CSV.",
+            },
+        ],
+        db_path=telemetry_db,
+    )
+    server, thread, base_url = start_dashboard_server(orchestrator=orch, port=0)
+    server.controller._resolve_idea_db_path = lambda: telemetry_db  # type: ignore[method-assign]
+    server.controller._assert_project_exists_for_ideas = lambda _pid: (None, ws_dir)  # type: ignore[method-assign]
+    try:
+        code, data = _http_json(f"{base_url}/api/projects/proj-alpha/ideas?status=pending")
+        assert code == 200
+        assert len(data["ideas"]) == 1
+        assert dash_mod is not None
+    finally:
+        server.shutdown()
+        server.server_close()
+        server.controller.wait_for_idle(timeout=5.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
+        store.close()
+
+
 
 

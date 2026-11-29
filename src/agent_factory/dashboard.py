@@ -160,6 +160,9 @@ class DashboardController:
                 secrets_to_redact=self.secrets_to_redact,
             )
         self._lock = threading.RLock()
+        self._projects_cache: list[dict[str, Any]] | None = None
+        self._projects_cache_at: float = 0.0
+        self._projects_cache_lock = threading.Lock()
         self._active_projects: set[str] = set()
         self._active_ops: dict[str, dict[str, Any]] = {}
         self._project_threads: dict[str, threading.Thread] = {}
@@ -690,8 +693,23 @@ class DashboardController:
         raw["last_event_at"] = last_event_at
         return _scrub_value(raw, self.secrets_to_redact)
 
+    def _invalidate_projects_cache(self) -> None:
+        with self._projects_cache_lock:
+            self._projects_cache = None
+            self._projects_cache_at = 0.0
+
     def list_projects(self) -> list[dict[str, Any]]:
-        """Return status summaries for every project stored in the local EventStore."""
+        """Return status summaries for every project stored in the local EventStore (3s TTL cache)."""
+        import time
+
+        now_mono = time.monotonic()
+        with self._projects_cache_lock:
+            if (
+                self._projects_cache is not None
+                and (now_mono - self._projects_cache_at) < 3.0
+            ):
+                return [dict(item) for item in self._projects_cache]
+
         summaries: list[dict[str, Any]] = []
         for pid in self.orchestrator.store.list_project_ids():
             try:
@@ -740,6 +758,11 @@ class DashboardController:
                         "last_event_at": None,
                     }
                 )
+        import time as _time
+
+        with self._projects_cache_lock:
+            self._projects_cache = [dict(item) for item in summaries]
+            self._projects_cache_at = _time.monotonic()
         return summaries
 
     def get_project_detail(self, project_id: str) -> dict[str, Any]:
@@ -1035,6 +1058,7 @@ class DashboardController:
         )
 
     def create_project(self, prompt: str) -> dict[str, Any]:
+        self._invalidate_projects_cache()
         """Create a new project from prompt with a clean synthesized title/slug and start INTERVIEW in background."""
         clean_prompt = str(prompt or "").strip()
         if not clean_prompt:
@@ -1839,6 +1863,7 @@ class DashboardController:
         }
 
     def send_message(self, project_id: str, message: str) -> dict[str, Any]:
+        self._invalidate_projects_cache()
         """Submit an interview reply or plan adjustment request for project_id in background."""
         validate_project_id(project_id)
         if not self.orchestrator.store.get_events(project_id):
@@ -2001,6 +2026,7 @@ class DashboardController:
         }
 
     def delete_project(self, project_id: str) -> dict[str, Any]:
+        self._invalidate_projects_cache()
         """Delete project events from SQLite and remove workspaces/<project_id> if present."""
         validate_project_id(project_id)
         with self._lock:
@@ -3067,8 +3093,12 @@ class DashboardController:
         status: str | None = None,
     ) -> dict[str, Any]:
         """List auto-improvement ideas for a generated project with per-status counts."""
-        self._assert_project_exists_for_ideas(project_id)
+        _ws_mgr, ws_dir = self._assert_project_exists_for_ideas(project_id)
         db_path = self._resolve_idea_db_path()
+        try:
+            idea_engine.deduplicate_project_ideas(project_id, ws_dir, db_path=db_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("deduplicate_project_ideas skipped: %s", exc)
         result = idea_engine.list_project_ideas(
             project_id,
             status=status,
@@ -3120,6 +3150,10 @@ class DashboardController:
             runner=eff_runner,
             model=eff_model,
         )
+        try:
+            idea_engine.deduplicate_project_ideas(project_id, ws_dir, db_path=db_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("deduplicate_project_ideas (generate) skipped: %s", exc)
         ideas = idea_engine.list_project_ideas(project_id, db_path=db_path)
         return _scrub_value(
             {
@@ -7694,10 +7728,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       max-width: 460px;
     }
     .triage-alert-banner {
+      position: static;
       padding: 10px 14px;
       border-radius: 10px;
       border: 1px solid rgba(245, 158, 11, 0.55);
-      background: rgba(245, 158, 11, 0.14);
+      background: var(--surface);
       color: var(--text);
       display: flex;
       flex-direction: column;
@@ -9189,8 +9224,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function apiFetch(url, options = {}) {
       const opts = Object.assign({}, options);
-      const isPeriodic = Boolean(opts.periodic);
+      const isPeriodic = Boolean(opts.periodic || opts.backgroundPoll);
       delete opts.periodic;
+      delete opts.backgroundPoll;
       const timeoutMs = resolveFetchTimeoutMs(url, opts.timeoutMs);
       delete opts.timeoutMs;
       const ctrl = new AbortController();
@@ -9213,9 +9249,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const elapsedMs = Math.round(performance.now() - t0);
         if (err && err.name === 'AbortError') {
           const secs = Math.round(timeoutMs / 1000);
-          if (isPeriodic) setServerBusyIndicator(true);
-          if (typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
-            window.reportLiwiClientError('fetch_timeout', 'Tiempo de espera agotado (' + secs + 's) en ' + String(url || ''), { endpoint: String(url || ''), error_type: 'timeout', elapsed_ms: elapsedMs, periodic: isPeriodic });
+          if (isPeriodic) {
+            setServerBusyIndicator(true);
+          } else if (typeof window.reportLiwiClientError === 'function' && String(url || '').indexOf('/api/telemetry/client-error') < 0) {
+            window.reportLiwiClientError('fetch_timeout', 'Tiempo de espera agotado (' + secs + 's) en ' + String(url || ''), { endpoint: String(url || ''), error_type: 'timeout', elapsed_ms: elapsedMs });
           }
           const timeoutErr = new Error('Tiempo de espera agotado (' + secs + 's).');
           timeoutErr.isTimeout = true;
@@ -16168,7 +16205,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           '<div class="proj-ideas-head">' +
             '<div><strong>💡 Auto-Mejoras del Proyecto</strong><div class="muted" style="font-size:0.8rem;">Sugerencias específicas de producto, UX y errores detectados para esta app.</div></div>' +
             '<button id="project-ideas-generate-btn" class="btn btn-primary btn-sm" type="button"' + (projectIdeasGenerateBusy ? ' disabled' : '') + '>' +
-              (projectIdeasGenerateBusy ? '⏳ Detectando...' : '💡 Detectar mejoras') +
+              (projectIdeasGenerateBusy ? '⏳ Analizando proyecto...' : '💡 Detectar mejoras') +
             '</button>' +
           '</div>' +
           cardsHtml;
@@ -16183,7 +16220,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               const res = await apiFetch('/api/projects/' + encodeURIComponent(pid) + '/ideas/generate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                timeoutMs: 195000,
+                timeoutMs: 45000,
                 body: JSON.stringify({ count: 3 }),
               });
               state.projectIdeasByPid[pid] = Array.isArray(res && res.ideas) ? res.ideas : [];
@@ -16516,7 +16553,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             '<tr style="border-bottom:1px solid var(--border);">' +
               '<td style="padding:6px;"><code>' + escapeHtml(String(p.pid)) + '</code></td>' +
               '<td style="padding:6px;"><strong>' + escapeHtml(String(p.role || p.name)) + '</strong><div class="muted" style="font-size:0.74rem;">' + escapeHtml(String(p.name || '')) + '</div></td>' +
-              '<td style="padding:6px;">' + escapeHtml(String(p.elapsed_seconds || 0)) + 's</td>' +
+              '<td style="padding:6px;">' + escapeHtml(Number(p.elapsed_seconds || 0) >= 60 ? (Math.floor(Number(p.elapsed_seconds || 0) / 60) + 'm ' + (Number(p.elapsed_seconds || 0) % 60) + 's') : (String(p.elapsed_seconds || 0) + 's')) + '</td>' +
               '<td style="padding:6px;">' + escapeHtml(String(p.memory_mb || 0)) + ' MB</td>' +
               '<td style="padding:6px;"><button type="button" class="btn btn-sm btn-warn" data-kill-pid="' + escapeHtml(String(p.pid)) + '">🛑 Forzar cierre</button></td>' +
             '</tr>'
@@ -16629,69 +16666,109 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 
-_FACTORY_PROC_TOKENS = (
-    "python",
-    "pytest",
-    "playwright",
-    "chromium",
-    "chrome",
-    "yt-dlp",
-    "ffmpeg",
-    "agy",
-    "node",
-    "uvicorn",
-    "waitress",
+_EXCLUDED_SYSTEM_PROCESS_NAMES = frozenset(
+    {
+        "code.exe",
+        "msedge.exe",
+        "msedgewebview2.exe",
+        "copilotapp.exe",
+        "pet.exe",
+        "openconsole.exe",
+        "explorer.exe",
+        "svchost.exe",
+        "conhost.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+    }
 )
 
 
+def _is_factory_scoped_process(
+    name: str,
+    cmdline: str,
+    *,
+    ppid: int,
+    self_pid: int,
+    parent_pid: int,
+    pid: int,
+    repo_marker: str,
+) -> bool:
+    if pid <= 0 or pid in {self_pid, parent_pid}:
+        return False
+    low_name = (name or "").strip().lower()
+    if low_name in _EXCLUDED_SYSTEM_PROCESS_NAMES:
+        return False
+    low_cmd = (cmdline or "").lower()
+    if "agent_factory.supervisor" in low_cmd or "-m agent_factory" in low_cmd:
+        return False
+    if ppid == self_pid:
+        return True
+    if repo_marker and repo_marker in low_cmd:
+        return True
+    if "projects/" in low_cmd or "projects\\" in low_cmd or "workspaces/" in low_cmd or "workspaces\\" in low_cmd:
+        return True
+    return ".liwi-staging" in low_cmd
+
+
 def _classify_process_role(name: str, cmdline: str, local_runner: Any | None = None) -> str:
+    import re
+
     low_cmd = (cmdline or "").lower()
     low_name = (name or "").lower()
-    if ".liwi-staging" in low_cmd or "pytest" in low_cmd or "pytest" in low_name:
-        return "Staging / Pruebas"
     if local_runner is not None:
         try:
             apps = local_runner.list_running() if hasattr(local_runner, "list_running") else ()
             for app in apps:
                 port = app.get("port") if isinstance(app, Mapping) else getattr(app, "port", None)
                 if port and str(port) in low_cmd:
-                    return f"App en puerto {port}"
+                    return f"App local :{port}"
         except Exception as exc:  # noqa: BLE001
             logger.debug("local_runner role lookup skipped: %s", exc)
-    if "playwright" in low_cmd or "chromium" in low_name or "chrome" in low_name:
-        return "Auditoría Visual / Playwright"
+    if ".liwi-staging" in low_cmd or "pytest" in low_cmd or "pytest" in low_name:
+        return "Pruebas pytest"
     if "agy" in low_name or "agy.exe" in low_cmd:
         return "Agente IA"
+    if "playwright" in low_cmd or "chromium" in low_name or "chrome" in low_name:
+        return "Auditoría Visual"
     if "yt-dlp" in low_name or "ffmpeg" in low_name or "yt-dlp" in low_cmd or "ffmpeg" in low_cmd:
-        return "Multimedia / Descarga"
-    return "Subproceso de Proyecto"
+        return "Multimedia"
+    m_proj = re.search(r"(?:projects|workspaces)[/\\]([a-zA-Z0-9_-]+)", cmdline or "")
+    if m_proj:
+        return f"Proyecto {m_proj.group(1)}"
+    return "Subproceso de Fábrica"
 
 
 def list_active_factory_processes(*, local_runner: Any | None = None) -> list[dict[str, Any]]:
-    """List active factory/project child processes without ever returning supervisor or dashboard PIDs."""
+    """List active factory/project child processes with real elapsed_seconds, excluding unrelated Windows apps."""
     import subprocess
     import time
 
     self_pid = os.getpid()
     parent_pid = os.getppid()
+    repo_marker = Path(__file__).resolve().parents[2].name.lower()
     results: list[dict[str, Any]] = []
     now_ts = time.time()
 
     try:
         import psutil  # type: ignore[import-not-found]
 
-        for proc in psutil.process_iter(["pid", "name", "cmdline", "create_time", "memory_info"]):
+        for proc in psutil.process_iter(["pid", "ppid", "name", "cmdline", "create_time", "memory_info"]):
             try:
                 pid = int(proc.info["pid"])
-                if pid <= 0 or pid in {self_pid, parent_pid}:
-                    continue
+                ppid = int(proc.info.get("ppid") or 0)
                 name = str(proc.info.get("name") or "")
                 cmd_parts = proc.info.get("cmdline") or []
                 cmdline = " ".join(str(x) for x in cmd_parts) if isinstance(cmd_parts, (list, tuple)) else str(cmd_parts)
-                low_all = f"{name} {cmdline}".lower()
-                if "agent_factory.supervisor" in low_all or "-m agent_factory" in low_all:
-                    continue
-                if not any(tok in low_all for tok in _FACTORY_PROC_TOKENS):
+                if not _is_factory_scoped_process(
+                    name,
+                    cmdline,
+                    ppid=ppid,
+                    self_pid=self_pid,
+                    parent_pid=parent_pid,
+                    pid=pid,
+                    repo_marker=repo_marker,
+                ):
                     continue
                 ctime = float(proc.info.get("create_time") or now_ts)
                 mem = proc.info.get("memory_info")
@@ -16701,7 +16778,7 @@ def list_active_factory_processes(*, local_runner: Any | None = None) -> list[di
                         "pid": pid,
                         "name": name or "python",
                         "role": _classify_process_role(name, cmdline, local_runner=local_runner),
-                        "elapsed_seconds": max(0, int(now_ts - ctime)),
+                        "elapsed_seconds": max(1, int(now_ts - ctime)),
                         "memory_mb": mem_mb,
                     }
                 )
@@ -16715,7 +16792,8 @@ def list_active_factory_processes(*, local_runner: Any | None = None) -> list[di
     if os.name == "nt":
         ps_cmd = (
             "Get-CimInstance Win32_Process | "
-            "Select-Object ProcessId,Name,CommandLine,WorkingSetSize,CreationDate | "
+            "Select-Object ProcessId,ParentProcessId,Name,CommandLine,WorkingSetSize,"
+            "@{N='ElapsedSeconds';E={if($_.CreationDate){[int][Math]::Max(1,([DateTimeOffset]::UtcNow-[DateTimeOffset]$_.CreationDate).TotalSeconds)}else{0}}} | "
             "ConvertTo-Json -Compress"
         )
         try:
@@ -16733,27 +16811,32 @@ def list_active_factory_processes(*, local_runner: Any | None = None) -> list[di
                     if not isinstance(item, dict):
                         continue
                     pid = int(item.get("ProcessId") or 0)
-                    if pid <= 0 or pid in {self_pid, parent_pid}:
-                        continue
+                    ppid = int(item.get("ParentProcessId") or 0)
                     name = str(item.get("Name") or "")
                     cmdline = str(item.get("CommandLine") or "")
-                    low_all = f"{name} {cmdline}".lower()
-                    if "agent_factory.supervisor" in low_all or "-m agent_factory" in low_all:
-                        continue
-                    if not any(tok in low_all for tok in _FACTORY_PROC_TOKENS):
+                    if not _is_factory_scoped_process(
+                        name,
+                        cmdline,
+                        ppid=ppid,
+                        self_pid=self_pid,
+                        parent_pid=parent_pid,
+                        pid=pid,
+                        repo_marker=repo_marker,
+                    ):
                         continue
                     ws_bytes = float(item.get("WorkingSetSize") or 0)
+                    elapsed_s = max(0, int(item.get("ElapsedSeconds") or 0))
                     results.append(
                         {
                             "pid": pid,
                             "name": name or "process",
                             "role": _classify_process_role(name, cmdline, local_runner=local_runner),
-                            "elapsed_seconds": 0,
+                            "elapsed_seconds": elapsed_s,
                             "memory_mb": round(ws_bytes / (1024 * 1024), 1),
                         }
                     )
         except Exception as exc:  # noqa: BLE001
-            logger.debug("local_runner role lookup skipped: %s", exc)
+            logger.debug("Win32_Process lookup skipped: %s", exc)
     return results
 
 
