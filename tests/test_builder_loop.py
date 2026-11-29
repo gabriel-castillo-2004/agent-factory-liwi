@@ -5394,3 +5394,170 @@ def test_debate_timeout_fallback_delivers_when_all_checks_pass(tmp_path: Path) -
         for ev in events
     )
     store.close()
+
+
+def test_incremental_fast_path_skips_debate_when_all_checks_green(tmp_path: Path) -> None:
+    from agent_factory.adapters.sqlite_store import SqliteEventStore
+    from agent_factory.domain.events import create_event
+    from agent_factory.domain.models import FileSpec, Plan
+
+    store = SqliteEventStore(db_path=tmp_path / "fast_path.db")
+    ws_mgr = WorkspaceManager(base_dir=tmp_path / "ws")
+    orch = Orchestrator(store=store, llm=FakeLLM(), workspace_manager=ws_mgr)
+    pid = "proj-fast-path"
+    orch.create_project(pid, "Fast Path App", "App")
+    ws_dir = ws_mgr.create_workspace(pid)
+    (ws_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (ws_dir / "tests" / "test_ok.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+
+    plan = Plan(
+        project_id=pid,
+        summary="Fast Path App",
+        rationale="Simple",
+        template_id="custom-webapp",
+        files=[FileSpec(path="index.html", purpose="UI", contract="<h1>Ok</h1>")],
+    )
+    now = datetime(2026, 11, 29, 16, 0, tzinfo=UTC)
+    p_hash = plan.compute_hash()
+    for ev in (
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "INTERVIEW", "to": "DEBATE"}, at=now),
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "DEBATE", "to": "MEDIATION"}, at=now),
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": "WAITING_APPROVAL", "plan_hash": p_hash, "plan": plan.model_dump(mode="json")},
+            at=now,
+        ),
+        create_event(pid, EventType.APPROVAL_RECORDED, {"decision": "approved", "plan_hash": p_hash}, at=now),
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "BUILDING", "to": "VERIFYING"}, at=now),
+        create_event(pid, EventType.PROJECT_DELIVERED, {"summary": "v1 delivered"}, at=now),
+        create_event(
+            pid,
+            EventType.STATE_TRANSITIONED,
+            {"from": "DELIVERED", "to": "CHANGE_REQUEST"},
+            at=now,
+        ),
+        create_event(
+            pid,
+            EventType.STATE_TRANSITIONED,
+            {"from": "CHANGE_REQUEST", "to": "INTERVIEW", "instructions": "Cambiar color de botón"},
+            at=now,
+        ),
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "INTERVIEW", "to": "DEBATE"}, at=now),
+        create_event(pid, EventType.STATE_TRANSITIONED, {"from": "DEBATE", "to": "MEDIATION"}, at=now),
+        create_event(
+            pid,
+            EventType.PLAN_CREATED,
+            {"to": "WAITING_APPROVAL", "plan_hash": p_hash, "plan": plan.model_dump(mode="json")},
+            at=now,
+        ),
+        create_event(pid, EventType.APPROVAL_RECORDED, {"decision": "approved", "plan_hash": p_hash}, at=now),
+    ):
+        store.append(ev)
+
+    code_agent = FakeCodeAgent(
+        test_gen_steps=[],
+        impl_steps=[{"index.html": "<!doctype html><html><body><h1>Updated</h1></body></html>\n"}],
+    )
+    runner = FakeRunner(
+        results=[CommandResult(exit_code=0, stdout="1 passed", test_results={"AT-01": True})]
+    )
+    worker = BuildWorker(
+        orchestrator=orch,
+        workspace_manager=ws_mgr,
+        code_agent=code_agent,
+        runner=runner,
+        vcs=FakeVCS(ci_results=[CIRunResult(passed=True, summary="CI ok")]),
+    )
+    worker._resolve_quality_auditor = lambda: type(  # type: ignore[method-assign]
+        "_NeverCalledAuditor",
+        (),
+        {
+            "audit_workspace": staticmethod(
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    AssertionError("Debate must be skipped on incremental fast-path")
+                )
+            )
+        },
+    )()
+
+    report = worker.run_job(pid)
+    assert report.failure_cause is None
+    assert orch.get_status(pid).state == ProjectState.DELIVERED
+    assert any(
+        ev.type == EventType.AGENT_INVOKED
+        and (ev.payload or {}).get("outcome") == "fast_path_skipped_debate"
+        for ev in store.get_events(pid)
+    )
+    store.close()
+
+
+def test_critic_scoped_diff_and_prior_audit_exclusions(tmp_path: Path) -> None:
+    from agent_factory.agents.quality_auditor import (
+        QUALITY_DIMENSION_ORDER,
+        ParentAuditor,
+        QualityAuditReport,
+        SubAuditResult,
+        compute_area_weights,
+    )
+
+    ws = tmp_path / "ws"
+    ws.mkdir(parents=True, exist_ok=True)
+    critic = ParentAuditor(llm=FakeLLM()).critic
+    weights = compute_area_weights(True)
+    exclusions = [
+        "Mejorar contraste de botones",
+        "Validar URLs de entrada",
+        "Limpiar logs temporales",
+        "Cuarta mejora fuera de ventana",
+    ]
+    diff_msgs = critic._build_diff_review_messages(
+        "proj-scope",
+        ws,
+        previous_report=QualityAuditReport(
+            has_ui=True,
+            global_score=80.0,
+            passed=False,
+            dimensions={
+                dim: SubAuditResult(
+                    dimension=dim,
+                    label=dim,
+                    score=80.0,
+                    weight=1.0 / len(QUALITY_DIMENSION_ORDER),
+                )
+                for dim in QUALITY_DIMENSION_ORDER
+            },
+        ),
+        prior_objections=[],
+        diff_text="diff --git a/app.py b/app.py\n@@ -1 +1 @@\n-old\n+new\n",
+        has_ui=True,
+        weights=weights,
+        spec=None,
+        plan=None,
+        test_results={"AT-01": True},
+        prior_audit_titles=exclusions,
+        extra_secrets=(),
+    )
+    joined_diff = diff_msgs[0]["content"] + "\n" + diff_msgs[1]["content"]
+    assert "ÚNICAMENTE" in joined_diff
+    assert "PROHIBIDO" in joined_diff
+    assert "Mejorar contraste de botones" in joined_diff
+    assert "Limpiar logs temporales" in joined_diff
+    assert "Cuarta mejora fuera de ventana" not in joined_diff
+
+    audit_msgs = critic._build_audit_messages(
+        "proj-scope",
+        ws,
+        has_ui=True,
+        weights=weights,
+        spec=None,
+        plan=None,
+        test_results={"AT-01": True},
+        prior_audit_titles=exclusions,
+        scoped_diff_text="diff --git a/app.py b/app.py\n@@ -1 +1 @@\n-a\n+b\n",
+        extra_secrets=(),
+    )
+    joined_audit = audit_msgs[0]["content"] + "\n" + audit_msgs[1]["content"]
+    assert "ÚNICAMENTE" in joined_audit
+    assert "Validar URLs de entrada" in joined_audit
+    assert "Cuarta mejora fuera de ventana" not in joined_audit

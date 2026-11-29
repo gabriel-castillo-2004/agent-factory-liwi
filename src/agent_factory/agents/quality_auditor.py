@@ -1620,6 +1620,18 @@ class AdversarialCritic:
             "desbordamiento horizontal scrollWidth > innerWidth o imágenes rotas naturalWidth === 0)."
         )
 
+    @staticmethod
+    def _format_prior_audit_exclusions_block(prior_audit_titles: Sequence[str]) -> str:
+        titles = [str(t).strip() for t in prior_audit_titles if str(t).strip()][:3]
+        if not titles:
+            return ""
+        items = "\n".join(f"- {t}" for t in titles)
+        return (
+            "\n\nAuditorías / Auto-Mejoras previas ya atendidas o descartadas "
+            "(NO vuelvas a levantar objeciones repetidas sobre estos temas):\n"
+            f"{items}"
+        )
+
     def _build_audit_messages(
         self,
         project_id: str,
@@ -1632,13 +1644,25 @@ class AdversarialCritic:
         test_results: Mapping[str, bool] | None,
         challenge_for_polish: bool = False,
         browser_smoke_findings: Sequence[str] = (),
+        prior_audit_titles: Sequence[str] = (),
+        scoped_diff_text: str | None = None,
         extra_secrets: Sequence[str],
     ) -> list[dict[str, str]]:
-        code_ctx = collect_workspace_code_context(
-            workspace_dir,
-            max_chars=24000,
-            extra_secrets=extra_secrets,
-        )
+        if scoped_diff_text is not None:
+            code_ctx = truncate_diff_for_debate(scoped_diff_text, max_bytes=12288)
+            scope_rule = (
+                "\nALCANCE ESTRICTO: Evalúa ÚNICAMENTE los hunks presentes en el `git diff` del cambio actual. "
+                "PROHIBIDO abrir, inspeccionar o criticar secciones o archivos no modificados."
+            )
+            code_label = "Git diff del cambio actual (~12 KB max)"
+        else:
+            code_ctx = collect_workspace_code_context(
+                workspace_dir,
+                max_chars=24000,
+                extra_secrets=extra_secrets,
+            )
+            scope_rule = ""
+            code_label = "Código del workspace"
         spec_summary = (
             spec.model_dump_json(indent=2)
             if spec is not None
@@ -1665,10 +1689,12 @@ class AdversarialCritic:
             "(nunca infles calificaciones sin respaldo).\n"
             f"{STRICT_RUBRIC_PROMPT_BLOCK}\n"
             "Emite objeciones accionables en `objections` con: `dimension`, `file_path`, `severity`, `issue`, `concrete_fix`."
+            + scope_rule
             + polish_hint
             + "\nResponde únicamente en formato JSON válido siguiendo el esquema solicitado."
         )
         browser_block = self._format_browser_findings_block(browser_smoke_findings)
+        exclusions_block = self._format_prior_audit_exclusions_block(prior_audit_titles)
         user_prompt = redact_secrets(
             f"Proyecto: {project_id}\n"
             f"UI detectada: {'Sí' if has_ui else 'No (API/CLI puro)'}\n"
@@ -1676,8 +1702,9 @@ class AdversarialCritic:
             f"Resultados de pruebas actuales: {dict(test_results or {})}\n\n"
             f"Criterios por Sub-Auditor:\n" + "\n".join(rubric_lines)
             + browser_block
+            + exclusions_block
             + f"\n\nEspecificación (Spec):\n{spec_summary[:4000]}\n\n"
-            + f"Código del workspace:\n{code_ctx or '(Sin archivos detectados)'}",
+            + f"{code_label}:\n{code_ctx or '(Sin archivos detectados)'}",
             extra_secrets=extra_secrets,
         )
         return [
@@ -1699,6 +1726,7 @@ class AdversarialCritic:
         plan: Plan | None,
         test_results: Mapping[str, bool] | None,
         browser_smoke_findings: Sequence[str] = (),
+        prior_audit_titles: Sequence[str] = (),
         extra_secrets: Sequence[str],
     ) -> list[dict[str, str]]:
         _ = (workspace_dir, spec, plan)
@@ -1718,13 +1746,15 @@ class AdversarialCritic:
         )
         sys_prompt = (
             "Eres el Agente 1 · Crítico Adversario realizando una RE-EVALUACIÓN BASADA EN `git diff`.\n"
-            "Inspecciona el diff aplicado tras las correcciones del Constructor, comprueba cuántas objeciones "
-            "fueron resueltas (`resolved_count`), resume lo verificado (`diff_summary`) y recalcula las 6 dimensiones "
-            "con rigor de evidencia.\n"
+            "EVALÚA ÚNICAMENTE los hunks presentes en el `git diff` del cambio actual. "
+            "PROHIBIDO abrir, inspeccionar o criticar secciones o archivos no modificados en este diff.\n"
+            "Comprueba cuántas objeciones fueron resueltas (`resolved_count`), resume lo verificado (`diff_summary`) "
+            "y recalcula las 6 dimensiones con rigor de evidencia.\n"
             f"{STRICT_RUBRIC_PROMPT_BLOCK}\n"
             "Responde únicamente en JSON válido."
         )
         browser_block = self._format_browser_findings_block(browser_smoke_findings)
+        exclusions_block = self._format_prior_audit_exclusions_block(prior_audit_titles)
         user_prompt = redact_secrets(
             f"Proyecto: {project_id}\n"
             f"Puntaje previo: {previous_report.global_score:.1f}%\n"
@@ -1733,6 +1763,7 @@ class AdversarialCritic:
             f"Objeciones planteadas anteriormente ({len(prior_objections)}):\n"
             + "\n".join(obj_lines)
             + browser_block
+            + exclusions_block
             + "\n\nGit diff acotado (~12 KB max) tras la respuesta del Constructor:\n"
             + bounded_diff,
             extra_secrets=extra_secrets,
@@ -2027,6 +2058,8 @@ class AdversarialCritic:
         version_label: str = "",
         challenge_for_polish: bool = False,
         browser_smoke_findings: Any = None,
+        prior_audit_titles: Sequence[str] = (),
+        scoped_diff_text: str | None = None,
         extra_secrets: Sequence[str] = (),
     ) -> QualityAuditReport:
         """Execute strict read-only Critic + 6 Sub-Auditors evaluation with fallback."""
@@ -2054,6 +2087,8 @@ class AdversarialCritic:
             test_results=test_results,
             challenge_for_polish=challenge_for_polish,
             browser_smoke_findings=norm_browser,
+            prior_audit_titles=prior_audit_titles,
+            scoped_diff_text=scoped_diff_text,
             extra_secrets=extra_secrets,
         )
         llm_dims, explicit_global, summary, raw_objs, _, _, source = (
@@ -2075,6 +2110,8 @@ class AdversarialCritic:
             version_label=version_label,
             challenge_for_polish=challenge_for_polish,
             browser_smoke_findings=norm_browser,
+            prior_audit_titles=prior_audit_titles,
+            scoped_diff_text=scoped_diff_text,
             extra_secrets=extra_secrets,
         )
 
@@ -2094,6 +2131,7 @@ class AdversarialCritic:
         version_label: str = "",
         challenge_for_polish: bool = False,
         browser_smoke_findings: Any = None,
+        prior_audit_titles: Sequence[str] = (),
         extra_secrets: Sequence[str] = (),
     ) -> tuple[QualityAuditReport, int, str]:
         """Inspect resulting git diff against prior objections to count fixes and re-score."""
@@ -2408,6 +2446,7 @@ class ParentAuditor:
         plan: Plan | None,
         test_results: Mapping[str, bool] | None,
         browser_smoke_findings: Sequence[str] = (),
+        prior_audit_titles: Sequence[str] = (),
         extra_secrets: Sequence[str],
     ) -> list[dict[str, str]]:
         return self.critic._build_audit_messages(
@@ -2435,6 +2474,8 @@ class ParentAuditor:
         version_label: str = "",
         challenge_for_polish: bool = False,
         browser_smoke_findings: Any = None,
+        prior_audit_titles: Sequence[str] = (),
+        scoped_diff_text: str | None = None,
         extra_secrets: Sequence[str] = (),
     ) -> QualityAuditReport:
         """Execute AdversarialCritic + 6 Sub-Auditors evaluation with adaptive weights and fallback."""
@@ -2449,6 +2490,8 @@ class ParentAuditor:
             version_label=version_label,
             challenge_for_polish=challenge_for_polish,
             browser_smoke_findings=browser_smoke_findings,
+            prior_audit_titles=prior_audit_titles,
+            scoped_diff_text=scoped_diff_text,
             extra_secrets=extra_secrets,
         )
 
@@ -2468,6 +2511,7 @@ class ParentAuditor:
         version_label: str = "",
         challenge_for_polish: bool = False,
         browser_smoke_findings: Any = None,
+        prior_audit_titles: Sequence[str] = (),
         extra_secrets: Sequence[str] = (),
     ) -> tuple[QualityAuditReport, int, str]:
         """Delegate git-diff re-evaluation cleanly to AdversarialCritic."""
@@ -2485,6 +2529,7 @@ class ParentAuditor:
             version_label=version_label,
             challenge_for_polish=challenge_for_polish,
             browser_smoke_findings=browser_smoke_findings,
+            prior_audit_titles=prior_audit_titles,
             extra_secrets=extra_secrets,
         )
 

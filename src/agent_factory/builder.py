@@ -1529,6 +1529,27 @@ class BuildWorker:
                     extra_secrets=self.secrets_to_redact,
                 )
 
+        def _collect_prior_audit_titles() -> list[str]:
+            titles: list[str] = []
+            try:
+                for ev in reversed(self.orchestrator.store.get_events(project_id)):
+                    pl = ev.payload if isinstance(ev.payload, Mapping) else {}
+                    if ev.type == EventType.AGENT_INVOKED and pl.get("agent") == "quality_auditor":
+                        cand = str(pl.get("summary_short") or "").strip()
+                        if cand and cand not in titles:
+                            titles.append(cand[:140])
+                    elif ev.type == EventType.PROJECT_DELIVERED:
+                        cand = str(pl.get("summary") or "").strip()
+                        if cand and cand not in titles:
+                            titles.append(cand[:140])
+                    if len(titles) >= 3:
+                        break
+            except Exception as exc:  # noqa: BLE001
+                _ = exc
+            return titles[:3]
+
+        prior_audit_titles = _collect_prior_audit_titles()
+
         def _invoke_initial_critic() -> QualityAuditReport:
             cur_status = self.orchestrator.get_status(project_id)
             spec = self.orchestrator.get_spec(project_id)
@@ -1543,18 +1564,33 @@ class BuildWorker:
                 max_rounds=max_code_rounds,
             )
             call_t0 = time.monotonic()
-            rep = auditor.audit_workspace(
-                project_id,
-                ws_dir,
-                spec=spec,
-                plan=job.plan,
-                test_results=job.test_results,
-                round_number=1,
-                project_name=cur_status.name or project_id,
-                challenge_for_polish=force_polish,
-                browser_smoke_findings=browser_smoke_findings,
-                extra_secrets=self.secrets_to_redact,
-            )
+            try:
+                rep = auditor.audit_workspace(
+                    project_id,
+                    ws_dir,
+                    spec=spec,
+                    plan=job.plan,
+                    test_results=job.test_results,
+                    round_number=1,
+                    project_name=cur_status.name or project_id,
+                    challenge_for_polish=force_polish,
+                    browser_smoke_findings=browser_smoke_findings,
+                    prior_audit_titles=prior_audit_titles,
+                    extra_secrets=self.secrets_to_redact,
+                )
+            except TypeError:
+                rep = auditor.audit_workspace(
+                    project_id,
+                    ws_dir,
+                    spec=spec,
+                    plan=job.plan,
+                    test_results=job.test_results,
+                    round_number=1,
+                    project_name=cur_status.name or project_id,
+                    challenge_for_polish=force_polish,
+                    browser_smoke_findings=browser_smoke_findings,
+                    extra_secrets=self.secrets_to_redact,
+                )
             _record_critic_call(rep, round(max(0.0, time.monotonic() - call_t0), 3))
             return rep
 
@@ -1901,21 +1937,39 @@ class BuildWorker:
             )
             diff_t0 = time.monotonic()
             try:
-                new_report, resolved_count, diff_summary = auditor.review_refinement_diff(
-                    project_id,
-                    ws_dir,
-                    previous_report=best_report,
-                    prior_objections=round_objections,
-                    diff_text=diff_text,
-                    spec=spec,
-                    plan=job.plan,
-                    test_results=job.test_results,
-                    round_number=ref_round + 1,
-                    project_name=cur_status.name or project_id,
-                    challenge_for_polish=force_polish,
-                    browser_smoke_findings=round_browser_findings,
-                    extra_secrets=self.secrets_to_redact,
-                )
+                try:
+                    new_report, resolved_count, diff_summary = auditor.review_refinement_diff(
+                        project_id,
+                        ws_dir,
+                        previous_report=best_report,
+                        prior_objections=round_objections,
+                        diff_text=diff_text,
+                        spec=spec,
+                        plan=job.plan,
+                        test_results=job.test_results,
+                        round_number=ref_round + 1,
+                        project_name=cur_status.name or project_id,
+                        challenge_for_polish=force_polish,
+                        browser_smoke_findings=round_browser_findings,
+                        prior_audit_titles=prior_audit_titles,
+                        extra_secrets=self.secrets_to_redact,
+                    )
+                except TypeError:
+                    new_report, resolved_count, diff_summary = auditor.review_refinement_diff(
+                        project_id,
+                        ws_dir,
+                        previous_report=best_report,
+                        prior_objections=round_objections,
+                        diff_text=diff_text,
+                        spec=spec,
+                        plan=job.plan,
+                        test_results=job.test_results,
+                        round_number=ref_round + 1,
+                        project_name=cur_status.name or project_id,
+                        challenge_for_polish=force_polish,
+                        browser_smoke_findings=round_browser_findings,
+                        extra_secrets=self.secrets_to_redact,
+                    )
             except CommandTimeoutError:
                 if cur_total > 0 and cur_passed >= cur_total:
                     _record_timeout_fallback("review_refinement_diff")
@@ -2527,6 +2581,8 @@ class BuildWorker:
         self,
         project_id: str,
         template_files: Mapping[str, str] | None = None,
+        *,
+        force_full_debate: bool = False,
     ) -> BuildReport:
         """Run or resume the build loop for project_id until DELIVERED, FAILED, or PAUSED_QUOTA."""
         validate_project_id(project_id)
@@ -3083,24 +3139,70 @@ class BuildWorker:
             ]
             combined_smoke_findings = tuple(smoke_browser_findings) + tuple(arch_violations)
 
-            # Parent Auditor + 6 Sub-Auditors + bounded 2-round quality refinement before delivery
-            (
-                quality_report,
-                tests_passed_count,
-                tests_total_count,
-                quality_restored_best,
-                quality_audit_dur,
-            ) = self._run_quality_audit_and_refinement(
-                project_id,
-                job,
-                ws_dir,
-                build_round=build_round,
-                max_code_rounds=max_code_rounds,
-                effective_plan=effective_plan,
-                tests_passed_count=tests_passed_count,
-                tests_total_count=tests_total_count,
-                browser_smoke_findings=combined_smoke_findings,
+            # Fast-Path incremental: skip slow Critic vs. Constructor debate when a post-delivery
+            # change passes 100% of checks cleanly (unless force_full_debate=True).
+            is_incremental_change = bool(mod_instructions) and any(
+                ev.type == EventType.PROJECT_DELIVERED
+                for ev in self.orchestrator.store.get_events(project_id)
             )
+            all_checks_green = (
+                tests_total_count > 0
+                and tests_passed_count >= tests_total_count
+                and not arch_violations
+            )
+            ruff_clean = True
+            if (
+                not force_full_debate
+                and is_incremental_change
+                and all_checks_green
+                and self.runner.__class__.__name__ != "FakeRunner"
+                and any(ws_dir.rglob("*.py"))
+            ):
+                ruff_exe = resolve_executable("ruff")
+                if ruff_exe:
+                    try:
+                        ruff_res = self.runner.run(
+                            [ruff_exe, "check", "."],
+                            cwd=ws_dir,
+                            timeout_seconds=30.0,
+                        )
+                        ruff_clean = ruff_res.exit_code == 0
+                    except (CommandTimeoutError, OSError):
+                        ruff_clean = False
+
+            if not force_full_debate and is_incremental_change and all_checks_green and ruff_clean:
+                self.orchestrator.record_state_call(
+                    project_id,
+                    ProjectState.BUILDING,
+                    model=self._active_code_agent_model(),
+                    agent="incremental_fast_path",
+                    duration_seconds=0.0,
+                    summary_short="Fast-Path incremental: 100% de verificaciones en verde, omitiendo debate completo",
+                    outcome="fast_path_skipped_debate",
+                    extra_secrets=self.secrets_to_redact,
+                )
+                quality_report = None
+                quality_restored_best = False
+                quality_audit_dur = 0.0
+            else:
+                # Parent Auditor + 6 Sub-Auditors + bounded 2-round quality refinement before delivery
+                (
+                    quality_report,
+                    tests_passed_count,
+                    tests_total_count,
+                    quality_restored_best,
+                    quality_audit_dur,
+                ) = self._run_quality_audit_and_refinement(
+                    project_id,
+                    job,
+                    ws_dir,
+                    build_round=build_round,
+                    max_code_rounds=max_code_rounds,
+                    effective_plan=effective_plan,
+                    tests_passed_count=tests_passed_count,
+                    tests_total_count=tests_total_count,
+                    browser_smoke_findings=combined_smoke_findings,
+                )
 
             # Local tests, HTTP Smoke Test, and Quality Audit passed! Transition to VERIFYING
             consecutive_noop_rounds = 0
